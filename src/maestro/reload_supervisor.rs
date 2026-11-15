@@ -141,9 +141,10 @@ impl ReloadSupervisor {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
-                    if self.control.in_progress().await.is_some()
-                        && let Some(command) = self.commands.recv().await
-                    {
+                    // Closing makes recv finish even with live senders if a config
+                    // write fails and releases its permit without sending a command.
+                    self.commands.close();
+                    while let Some(command) = self.commands.recv().await {
                         self.reload(command).await;
                     }
                     break;
