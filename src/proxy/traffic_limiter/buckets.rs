@@ -530,8 +530,11 @@ impl CidrBucket {
         }
     }
 
-    pub(super) fn cleanup_idle_users(&self) {
-        self.users
-            .retain(|_, share| share.active_conns.load(Ordering::Relaxed) > 0);
+    pub(super) fn can_reclaim(&self, epoch: u64) -> bool {
+        // Admission increments under the same entry lock as retain. Acquire
+        // pairs with the last release so both directions' charges are visible.
+        self.active_leases.load(Ordering::Acquire) == 0
+            && DirectionBucket::unpack(self.up.used.state.load(Ordering::Relaxed)).0 < epoch
+            && DirectionBucket::unpack(self.down.used.state.load(Ordering::Relaxed)).0 < epoch
     }
 }

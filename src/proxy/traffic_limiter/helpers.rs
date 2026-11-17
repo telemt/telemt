@@ -21,7 +21,7 @@ pub(super) fn decrement_atomic_saturating(counter: &AtomicU64, by: u64) {
             return;
         }
         let next = current.saturating_sub(by);
-        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+        match counter.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => return,
             Err(actual) => current = actual,
         }

@@ -2,6 +2,7 @@ use super::*;
 use crate::config::CidrRateLimitKey;
 
 mod bucket_contention;
+mod cidr_cleanup;
 
 impl DirectionBucket {
     pub(crate) fn should_force_reserve_failure(&self) -> bool {

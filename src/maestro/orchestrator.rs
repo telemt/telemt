@@ -433,6 +433,13 @@ pub(super) async fn run_telemt_core(
         return Err(error.into());
     }
 
+    let limiter = Arc::clone(&active_runtime.load().proxy_shared.traffic_limiter);
+    process_control_plane
+        .spawn(limiter.run_cidr_cleanup())
+        .map_err(|_| {
+            std::io::Error::other("process control-plane closed during limiter startup")
+        })?;
+
     runtime_watch_tx.send_replace(Some(active_runtime.load_full().watch_state()));
     active_runtime_tx.send_replace(Some(active_runtime.clone()));
     runtime_tasks::mark_runtime_ready(&startup_tracker).await;
