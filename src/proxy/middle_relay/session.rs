@@ -197,6 +197,7 @@ where
         peer,
         translated_local_addr,
         effective_tag_array,
+        session_cancel.clone(),
     )));
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -234,91 +235,38 @@ where
     let mut child_tasks = RelayChildTasks {
         c2me_sender,
         me_writer,
-        flow_cancel: flow_cancel.clone(),
+        flow_cancel,
         stop_tx: Some(stop_tx),
     };
 
-    let mut main_result: Result<()> = Ok(());
     let mut c2me_completed = None;
     let mut writer_completed = None;
     let mut client_closed = false;
     let mut frame_counter: u64 = 0;
-    let mut route_watch_open = true;
-    let mut seen_pressure_seq = relay_pressure_event_seq_in(shared.as_ref());
-    loop {
-        if shared.conntrack_pressure_active() && !pressure_caps_applied {
-            relay_idle_policy.apply_pressure_caps(config.server.conntrack_control.profile);
-            pressure_caps_applied = true;
-        }
-
-        if relay_idle_policy.enabled
-            && maybe_evict_idle_candidate_on_pressure_in(
-                shared.as_ref(),
-                conn_id,
-                &mut seen_pressure_seq,
-                stats.as_ref(),
-            )
-        {
-            info!(
-                conn_id,
-                trace_id = format_args!("0x{:016x}", trace_id),
-                user = %user,
-                "Middle-relay pressure eviction for idle-candidate session"
-            );
-            let _ = enqueue_c2me_command_in(
-                shared.as_ref(),
-                &c2me_tx,
-                C2MeCommand::Close,
-                c2me_send_timeout,
-                stats.as_ref(),
-            )
-            .await;
-            main_result = Err(ProxyError::Proxy(
-                "middle-relay session evicted under pressure (idle-candidate)".to_string(),
-            ));
-            break;
-        }
-
-        if let Some(cutover) =
-            affected_cutover_state(&route_rx, RelayRouteMode::Middle, route_snapshot.generation)
-        {
-            let delay = cutover_stagger_delay(session_id, cutover.generation);
-            warn!(
-                conn_id,
-                target_mode = cutover.mode.as_str(),
-                cutover_generation = cutover.generation,
-                delay_ms = delay.as_millis() as u64,
-                "Cutover affected middle session, closing client connection"
-            );
-            let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
-            tokio::time::sleep(delay).await;
-            let _ = enqueue_c2me_command_in(
-                shared.as_ref(),
-                &c2me_tx,
-                C2MeCommand::Close,
-                c2me_send_timeout,
-                stats.as_ref(),
-            )
-            .await;
-            main_result = Err(ProxyError::RouteSwitched);
-            break;
-        }
-
-        tokio::select! {
-            // A terminal child result must wake an otherwise idle client relay.
-            joined = &mut child_tasks.c2me_sender => {
-                c2me_completed = Some(joined);
-                break;
+    // Keep revocation armed while a selected frame waits for shaping, quota,
+    // byte permits or a queue slot, including a blocked Close on client EOF.
+    let relay = async {
+        let mut route_watch_open = true;
+        let mut seen_pressure_seq = relay_pressure_event_seq_in(shared.as_ref());
+        loop {
+            if shared.conntrack_pressure_active() && !pressure_caps_applied {
+                relay_idle_policy.apply_pressure_caps(config.server.conntrack_control.profile);
+                pressure_caps_applied = true;
             }
-            joined = &mut child_tasks.me_writer => {
-                writer_completed = Some(joined);
-                break;
-            }
-            _ = session_cancel.cancelled() => {
-                warn!(
-                    user = %user,
+
+            if relay_idle_policy.enabled
+                && maybe_evict_idle_candidate_on_pressure_in(
+                    shared.as_ref(),
                     conn_id,
-                    "Disabled user middle session cancelled"
+                    &mut seen_pressure_seq,
+                    stats.as_ref(),
+                )
+            {
+                info!(
+                    conn_id,
+                    trace_id = format_args!("0x{:016x}", trace_id),
+                    user = %user,
+                    "Middle-relay pressure eviction for idle-candidate session"
                 );
                 let _ = enqueue_c2me_command_in(
                     shared.as_ref(),
@@ -326,152 +274,183 @@ where
                     C2MeCommand::Close,
                     c2me_send_timeout,
                     stats.as_ref(),
+                    &session_cancel,
                 )
                 .await;
-                main_result = Err(ProxyError::UserDisabled {
-                    user: user.clone(),
-                });
-                break;
+                break Err(ProxyError::Proxy(
+                    "middle-relay session evicted under pressure (idle-candidate)".to_string(),
+                ));
             }
-            changed = route_rx.changed(), if route_watch_open => {
-                if changed.is_err() {
-                    route_watch_open = false;
+
+            if let Some(cutover) =
+                affected_cutover_state(&route_rx, RelayRouteMode::Middle, route_snapshot.generation)
+            {
+                let delay = cutover_stagger_delay(session_id, cutover.generation);
+                warn!(
+                    conn_id,
+                    target_mode = cutover.mode.as_str(),
+                    cutover_generation = cutover.generation,
+                    delay_ms = delay.as_millis() as u64,
+                    "Cutover affected middle session, closing client connection"
+                );
+                let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
+                tokio::time::sleep(delay).await;
+                let _ = enqueue_c2me_command_in(
+                    shared.as_ref(),
+                    &c2me_tx,
+                    C2MeCommand::Close,
+                    c2me_send_timeout,
+                    stats.as_ref(),
+                    &session_cancel,
+                )
+                .await;
+                break Err(ProxyError::RouteSwitched);
+            }
+
+            tokio::select! {
+                // A terminal child result must wake an otherwise idle client relay.
+                joined = &mut child_tasks.c2me_sender => {
+                    c2me_completed = Some(joined);
+                    break Ok(());
                 }
-            }
-            payload_result = read_client_payload_with_idle_policy_in(
-                &mut crypto_reader,
-                proto_tag,
-                frame_limit,
-                &buffer_pool,
-                &forensics,
-                &mut frame_counter,
-                &stats,
-                shared.as_ref(),
-                &relay_idle_policy,
-                &mut relay_idle_state,
-                last_downstream_activity_ms.as_ref(),
-                session_started_at,
-            ) => {
-                match payload_result {
-                    Ok(Some((payload, quickack))) => {
-                        trace!(conn_id, bytes = payload.len(), "C->ME frame");
-                        wait_for_traffic_budget(
-                            traffic_lease.as_ref(),
-                            RateDirection::Up,
-                            payload.len() as u64,
-                            None,
-                        )
-                        .await?;
-                        forensics.bytes_c2me = forensics
-                            .bytes_c2me
-                            .saturating_add(payload.len() as u64);
-                        if let (Some(limit), Some(quota_handle)) =
-                            (quota_limit, quota_handle.as_ref())
-                        {
-                            match reserve_user_quota_with_yield(
-                                quota_handle,
+                joined = &mut child_tasks.me_writer => {
+                    writer_completed = Some(joined);
+                    break Ok(());
+                }
+                changed = route_rx.changed(), if route_watch_open => {
+                    if changed.is_err() {
+                        route_watch_open = false;
+                    }
+                }
+                payload_result = read_client_payload_with_idle_policy_in(
+                    &mut crypto_reader,
+                    proto_tag,
+                    frame_limit,
+                    &buffer_pool,
+                    &forensics,
+                    &mut frame_counter,
+                    &stats,
+                    shared.as_ref(),
+                    &relay_idle_policy,
+                    &mut relay_idle_state,
+                    last_downstream_activity_ms.as_ref(),
+                    session_started_at,
+                ) => {
+                    match payload_result {
+                        Ok(Some((payload, quickack))) => {
+                            trace!(conn_id, bytes = payload.len(), "C->ME frame");
+                            wait_for_traffic_budget(
+                                traffic_lease.as_ref(),
+                                RateDirection::Up,
                                 payload.len() as u64,
-                                limit,
-                                stats.as_ref(),
-                                &flow_cancel,
                                 None,
                             )
-                            .await
+                            .await?;
+                            forensics.bytes_c2me = forensics
+                                .bytes_c2me
+                                .saturating_add(payload.len() as u64);
+                            if let (Some(limit), Some(quota_handle)) =
+                                (quota_limit, quota_handle.as_ref())
                             {
-                                Ok(_) => {}
-                                Err(MiddleQuotaReserveError::LimitExceeded) => {
-                                    main_result = Err(ProxyError::DataQuotaExceeded {
-                                        user: user.clone(),
-                                    });
-                                    break;
+                                match reserve_user_quota_with_yield(
+                                    quota_handle,
+                                    payload.len() as u64,
+                                    limit,
+                                    stats.as_ref(),
+                                    &session_cancel,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {}
+                                    Err(MiddleQuotaReserveError::LimitExceeded) => {
+                                        break Err(ProxyError::DataQuotaExceeded {
+                                            user: user.clone(),
+                                        });
+                                    }
+                                    Err(MiddleQuotaReserveError::Contended) => {
+                                        break Err(ProxyError::Proxy(
+                                            "ME C->ME quota reservation contended".into(),
+                                        ));
+                                    }
+                                    Err(MiddleQuotaReserveError::Cancelled) => {
+                                        break Err(ProxyError::Proxy(
+                                            "ME C->ME quota reservation cancelled".into(),
+                                        ));
+                                    }
+                                    Err(MiddleQuotaReserveError::DeadlineExceeded) => {
+                                        break Err(ProxyError::Proxy(
+                                            "ME C->ME quota reservation deadline exceeded".into(),
+                                        ));
+                                    }
                                 }
-                                Err(MiddleQuotaReserveError::Contended) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation contended".into(),
-                                    ));
-                                    break;
+                                if let Some(user_stats) = quota_user_stats.as_deref() {
+                                    stats.add_user_octets_from_handle(user_stats, payload.len() as u64);
+                                } else {
+                                    stats.add_user_octets_from(&user, payload.len() as u64);
                                 }
-                                Err(MiddleQuotaReserveError::Cancelled) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation cancelled".into(),
-                                    ));
-                                    break;
-                                }
-                                Err(MiddleQuotaReserveError::DeadlineExceeded) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation deadline exceeded".into(),
-                                    ));
-                                    break;
-                                }
-                            }
-                            if let Some(user_stats) = quota_user_stats.as_deref() {
-                                stats.add_user_octets_from_handle(user_stats, payload.len() as u64);
                             } else {
                                 stats.add_user_octets_from(&user, payload.len() as u64);
                             }
-                        } else {
-                            stats.add_user_octets_from(&user, payload.len() as u64);
-                        }
-                        let mut flags = proto_flags;
-                        if quickack {
-                            flags |= RPC_FLAG_QUICKACK;
-                        }
-                        if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
-                            flags |= RPC_FLAG_NOT_ENCRYPTED;
-                        }
-                        let payload_permit = match acquire_c2me_payload_permit(
-                            &c2me_byte_semaphore,
-                            payload.len(),
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(permit) => permit,
-                            Err(e) => {
-                                main_result = Err(e);
-                                break;
+                            let mut flags = proto_flags;
+                            if quickack {
+                                flags |= RPC_FLAG_QUICKACK;
                             }
-                        };
-                        // Keep client read loop lightweight: route heavy ME send path via a dedicated task.
-                        if enqueue_c2me_command_in(
-                            shared.as_ref(),
-                            &c2me_tx,
-                            C2MeCommand::Data {
-                                payload,
-                                flags,
-                                _permit: payload_permit,
-                            },
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await
-                            .is_err()
-                        {
-                            main_result = Err(ProxyError::Proxy("ME sender channel closed".into()));
-                            break;
+                            if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
+                                flags |= RPC_FLAG_NOT_ENCRYPTED;
+                            }
+                            let payload_permit = acquire_c2me_payload_permit(
+                                &c2me_byte_semaphore,
+                                payload.len(),
+                                c2me_send_timeout,
+                                stats.as_ref(),
+                            )
+                            .await?;
+                            if enqueue_c2me_command_in(
+                                shared.as_ref(),
+                                &c2me_tx,
+                                C2MeCommand::Data {
+                                    payload,
+                                    flags,
+                                    _permit: payload_permit,
+                                },
+                                c2me_send_timeout,
+                                stats.as_ref(),
+                                &session_cancel,
+                            )
+                            .await.is_err()
+                            {
+                                break Err(ProxyError::Proxy("ME sender channel closed".into()));
+                            }
                         }
-                    }
-                    Ok(None) => {
-                        debug!(conn_id, "Client EOF");
-                        client_closed = true;
-                        let _ = enqueue_c2me_command_in(
-                            shared.as_ref(),
-                            &c2me_tx,
-                            C2MeCommand::Close,
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await;
-                        break;
-                    }
-                    Err(e) => {
-                        main_result = Err(e);
-                        break;
+                        Ok(None) => {
+                            debug!(conn_id, "Client EOF");
+                            client_closed = true;
+                            let _ = enqueue_c2me_command_in(
+                                shared.as_ref(),
+                                &c2me_tx,
+                                C2MeCommand::Close,
+                                c2me_send_timeout,
+                                stats.as_ref(),
+                                &session_cancel,
+                            )
+                            .await;
+                            break Ok(());
+                        }
+                        Err(e) => break Err(e),
                     }
                 }
             }
         }
+    };
+    let mut main_result = tokio::select! {
+        biased;
+        _ = session_cancel.cancelled() => Ok(()),
+        result = relay => result,
+    };
+    if session_cancel.is_cancelled() {
+        warn!(user = %user, conn_id, "Disabled user middle session cancelled");
+        main_result = Err(ProxyError::UserDisabled { user: user.clone() });
     }
 
     drop(c2me_tx);

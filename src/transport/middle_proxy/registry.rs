@@ -128,6 +128,8 @@ impl BindingInner {
 }
 
 pub struct ConnRegistry {
+    #[cfg(test)]
+    pub(super) unregister_calls: AtomicU64,
     routing: RoutingTable,
     writers: WriterTable,
     hot_binding: HotBindingTable,
@@ -212,6 +214,8 @@ impl ConnRegistry {
         let route_channel_capacity = route_channel_capacity.max(1);
         let (cleanup_tx, cleanup_rx) = mpsc::channel(connection_cleanup_capacity.max(1));
         Self {
+            #[cfg(test)]
+            unregister_calls: AtomicU64::new(0),
             routing: RoutingTable {
                 map: DashMap::new(),
                 byte_budget: DashMap::new(),

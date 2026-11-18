@@ -17,6 +17,13 @@ const ME_CLOSE_SIGNAL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 impl MePool {
     /// Sends an extended close signal for a client-bound ME connection.
     pub async fn send_close(self: &Arc<Self>, conn_id: u64) -> Result<()> {
+        self.send_close_signal(conn_id).await;
+        self.registry.unregister(conn_id).await;
+        Ok(())
+    }
+
+    /// Sends the bounded close signal while leaving unregistration to the route lease.
+    pub(crate) async fn send_close_signal(self: &Arc<Self>, conn_id: u64) {
         if let Some(w) = self.registry.get_writer(conn_id).await {
             let payload = build_control_payload(RPC_CLOSE_EXT_U32, conn_id);
             match w.tx.try_send(WriterCommand::ControlAndFlush(payload)) {
@@ -54,9 +61,6 @@ impl MePool {
         } else {
             debug!(conn_id, "ME close skipped (writer missing)");
         }
-
-        self.registry.unregister(conn_id).await;
-        Ok(())
     }
 
     /// Sends the compact close signal used by ME-side forced connection teardown.

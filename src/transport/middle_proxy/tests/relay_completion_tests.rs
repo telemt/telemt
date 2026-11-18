@@ -19,10 +19,15 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+#[path = "relay_upload_cancel_tests.rs"]
+mod upload_cancel;
+
 struct RelayFixture {
     pool: Arc<MePool>,
     stats: Arc<Stats>,
     client: DuplexStream,
+    cipher: AesCtr,
+    buffers: Arc<BufferPool>,
     task: AbortOnDropHandle<Result<()>>,
     cancel: CancellationToken,
     routes: RouteRuntimeController,
@@ -31,6 +36,21 @@ struct RelayFixture {
 
 impl RelayFixture {
     async fn new(mode: MeRouteNoWriterMode) -> Self {
+        Self::with_config(
+            mode,
+            ProxyConfig::default(),
+            ProxySharedState::new(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn with_config(
+        mode: MeRouteNoWriterMode,
+        mut config: ProxyConfig,
+        shared: Arc<ProxySharedState>,
+        cancel: CancellationToken,
+    ) -> Self {
         let mut pool = make_pool().await;
         let route = Arc::get_mut(&mut Arc::get_mut(&mut pool).unwrap().route_runtime).unwrap();
         route
@@ -38,13 +58,15 @@ impl RelayFixture {
             .store(mode.as_u8(), Ordering::Relaxed);
         route.me_route_no_writer_wait = Duration::from_millis(20);
         route.me_route_hybrid_max_wait = Duration::from_millis(50);
+        route.me_route_blocking_send_timeout = Some(Duration::from_millis(
+            config.general.me_route_blocking_send_timeout_ms,
+        ));
         let stats = pool.stats.clone();
-        let mut config = ProxyConfig::default();
         // The observation deadline must expire well before ordinary client idle handling.
         config.timeouts.relay_client_idle_soft_secs = 60;
         config.timeouts.relay_client_idle_hard_secs = 120;
         let routes = RouteRuntimeController::new(RelayRouteMode::Middle);
-        let cancel = CancellationToken::new();
+        let buffers = Arc::new(BufferPool::new());
         // This isolated pool has no other registrants; reserve the preceding ID.
         let (preceding_id, _) = pool.registry.register().await;
         pool.registry.unregister(preceding_id).await;
@@ -70,14 +92,14 @@ impl RelayFixture {
             pool.clone(),
             stats.clone(),
             Arc::new(config),
-            Arc::new(BufferPool::new()),
+            buffers.clone(),
             "127.0.0.1:443".parse().unwrap(),
             pool.rng.clone(),
             routes.subscribe(),
             routes.snapshot(),
             0xB5,
             cancel.clone(),
-            ProxySharedState::new(),
+            shared,
             quota,
         )));
         timeout(Duration::from_secs(1), async {
@@ -94,6 +116,8 @@ impl RelayFixture {
             pool,
             stats,
             client,
+            cipher: AesCtr::new(&[0; 32], 0),
+            buffers,
             task,
             cancel,
             routes,
@@ -104,7 +128,7 @@ impl RelayFixture {
     async fn send_frame(&mut self) {
         let mut frame = 2048u32.to_le_bytes().to_vec();
         frame.extend_from_slice(&[0x42; 2048]);
-        let encrypted = AesCtr::new(&[0; 32], 0).encrypt(&frame);
+        let encrypted = self.cipher.encrypt(&frame);
         self.client.write_all(&encrypted).await.unwrap();
     }
 

@@ -56,11 +56,12 @@ pub(super) async fn enqueue_c2me_command_in(
     cmd: C2MeCommand,
     send_timeout: Option<Duration>,
     stats: &Stats,
+    session_cancel: &CancellationToken,
 ) -> std::result::Result<(), mpsc::error::SendError<C2MeCommand>> {
-    match tx.try_send(cmd) {
-        Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Closed(cmd)) => Err(mpsc::error::SendError(cmd)),
-        Err(mpsc::error::TrySendError::Full(cmd)) => {
+    let permit = match tx.try_reserve() {
+        Ok(permit) => permit,
+        Err(mpsc::error::TrySendError::Closed(())) => return Err(mpsc::error::SendError(cmd)),
+        Err(mpsc::error::TrySendError::Full(())) => {
             stats.increment_me_c2me_send_full_total();
             stats.increment_me_c2me_send_high_water_total();
             note_relay_pressure_event_in(shared);
@@ -79,17 +80,21 @@ pub(super) async fn enqueue_c2me_command_in(
                 None => tx.reserve().await,
             };
             match reserve_result {
-                Ok(permit) => {
-                    permit.send(cmd);
-                    Ok(())
-                }
+                Ok(permit) => permit,
                 Err(_) => {
                     stats.increment_me_c2me_send_timeout_total();
-                    Err(mpsc::error::SendError(cmd))
+                    return Err(mpsc::error::SendError(cmd));
                 }
             }
         }
+    };
+    // The session select interrupts pending waits. Recheck at the commit point
+    // for capacity that became available during the same poll as revocation.
+    if session_cancel.is_cancelled() {
+        return Err(mpsc::error::SendError(cmd));
     }
+    permit.send(cmd);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -100,5 +105,51 @@ pub(crate) async fn enqueue_c2me_command(
     stats: &Stats,
 ) -> std::result::Result<(), mpsc::error::SendError<C2MeCommand>> {
     let shared = ProxySharedState::new();
-    enqueue_c2me_command_in(shared.as_ref(), tx, cmd, send_timeout, stats).await
+    enqueue_c2me_command_in(
+        shared.as_ref(),
+        tx,
+        cmd,
+        send_timeout,
+        stats,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revoked_upload_returns_ready_slot_without_publishing_data() {
+        let shared = ProxySharedState::new();
+        let stats = Stats::default();
+        let bytes = Arc::new(Semaphore::new(1));
+        let (tx, mut rx) = mpsc::channel(1);
+        for initially_full in [false, true] {
+            let cancel = CancellationToken::new();
+            let slot = initially_full.then(|| tx.try_reserve().unwrap());
+            let cmd = C2MeCommand::Data {
+                payload: Arc::new(BufferPool::new()).get(),
+                flags: 0,
+                _permit: bytes.clone().try_acquire_owned().unwrap(),
+            };
+            let mut enqueue = tokio_test::task::spawn(enqueue_c2me_command_in(
+                &shared, &tx, cmd, None, &stats, &cancel,
+            ));
+            if initially_full {
+                assert!(enqueue.poll().is_pending()); // Cooperative yield.
+                assert!(enqueue.poll().is_pending()); // Slot reservation.
+            }
+            cancel.cancel();
+            drop(slot);
+            assert!(matches!(enqueue.poll(), std::task::Poll::Ready(Err(_))));
+            assert_eq!(tx.capacity(), 1);
+            assert_eq!(bytes.available_permits(), 1);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
 }

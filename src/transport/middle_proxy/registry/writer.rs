@@ -73,6 +73,8 @@ impl ConnRegistry {
 
     /// Unregister connection, returning associated writer_id if any.
     pub async fn unregister(&self, id: u64) -> Option<u64> {
+        #[cfg(test)]
+        self.unregister_calls.fetch_add(1, Ordering::Relaxed);
         self.routing.map.remove(&id);
         self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);

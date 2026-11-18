@@ -9,38 +9,55 @@ pub(super) async fn run_c2me_sender(
     peer: SocketAddr,
     translated_local_addr: SocketAddr,
     effective_tag_array: Option<[u8; 16]>,
+    session_cancel: CancellationToken,
 ) -> Result<()> {
-    let mut sent_since_yield = 0usize;
-    while let Some(cmd) = c2me_rx.recv().await {
-        match cmd {
-            C2MeCommand::Data {
-                payload,
-                flags,
-                _permit,
-            } => {
-                me_pool_c2me
-                    .send_proxy_req_pooled(
-                        conn_id,
-                        success.dc_idx,
-                        peer,
-                        translated_local_addr,
-                        payload,
-                        _permit,
-                        flags,
-                        effective_tag_array,
-                    )
-                    .await?;
-                sent_since_yield = sent_since_yield.saturating_add(1);
-                if should_yield_c2me_sender(sent_since_yield, !c2me_rx.is_empty()) {
-                    sent_since_yield = 0;
-                    tokio::task::yield_now().await;
-                }
+    let forward = async {
+        let mut sent_since_yield = 0usize;
+        while let Some(cmd) = c2me_rx.recv().await {
+            if session_cancel.is_cancelled() {
+                break;
             }
-            C2MeCommand::Close => {
-                let _ = me_pool_c2me.send_close(conn_id).await;
-                return Ok(());
+            match cmd {
+                C2MeCommand::Data {
+                    payload,
+                    flags,
+                    _permit,
+                } => {
+                    me_pool_c2me
+                        .send_proxy_req_pooled(
+                            conn_id,
+                            success.dc_idx,
+                            peer,
+                            translated_local_addr,
+                            payload,
+                            _permit,
+                            flags,
+                            effective_tag_array,
+                        )
+                        .await?;
+                    sent_since_yield = sent_since_yield.saturating_add(1);
+                    if should_yield_c2me_sender(sent_since_yield, !c2me_rx.is_empty()) {
+                        sent_since_yield = 0;
+                        tokio::task::yield_now().await;
+                    }
+                }
+                C2MeCommand::Close => return Ok(true),
             }
         }
+        Ok::<_, ProxyError>(false)
+    };
+    let close_requested = tokio::select! {
+        biased;
+        _ = session_cancel.cancelled() => false,
+        result = forward => result?,
+    };
+    drop(c2me_rx);
+    if close_requested {
+        return me_pool_c2me.send_close(conn_id).await;
+    }
+    if session_cancel.is_cancelled() {
+        // Revocation discards queued uploads. The parent still owns route cleanup.
+        me_pool_c2me.send_close_signal(conn_id).await;
     }
     Ok(())
 }
