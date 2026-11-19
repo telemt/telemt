@@ -30,7 +30,7 @@ const DATA_ROUTE_MAX_ATTEMPTS: usize = 3;
 const DATA_ROUTE_QUEUE_FULL_STARVATION_THRESHOLD: u8 = 3;
 const FAIRNESS_DRAIN_BUDGET_PER_LOOP: usize = 128;
 
-fn should_close_on_route_result_for_data(result: RouteResult) -> bool {
+fn should_close_on_fairshare_result(result: RouteResult) -> bool {
     matches!(result, RouteResult::NoConn | RouteResult::ChannelClosed)
 }
 
@@ -210,7 +210,7 @@ async fn drain_fairness_scheduler(
                 continue;
             }
         }
-        if action == DispatchAction::CloseFlow || should_close_on_route_result_for_data(routed) {
+        if action == DispatchAction::CloseFlow || should_close_on_fairshare_result(routed) {
             fairness.remove_flow(cid);
             data_route_queue_full_streak.remove(&cid);
             reg.unregister(cid).await;
@@ -398,27 +398,16 @@ pub(crate) async fn reader_loop(
                         data_route_queue_full_streak.remove(&cid);
                         continue;
                     }
+                    // Ordinary routing retains no frame for a later retry. Once delivery
+                    // fails, accepting another DATA frame would leave a gap in the stream.
                     report_route_drop(routed, stats.as_ref());
-                    if should_close_on_route_result_for_data(routed) {
-                        fairness.remove_flow(cid);
-                        data_route_queue_full_streak.remove(&cid);
-                        reg.unregister(cid).await;
-                        send_close_conn(&tx, cid).await;
+                    fairness.remove_flow(cid);
+                    data_route_queue_full_streak.remove(&cid);
+                    reg.unregister(cid).await;
+                    send_close_conn(&tx, cid).await;
+                    // Preserve the queue-full drain opportunity for pending fairshare work.
+                    if !is_data_route_queue_full(routed) {
                         continue;
-                    }
-                    if is_data_route_queue_full(routed) {
-                        let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
-                        *streak = streak.saturating_add(1);
-                        if should_close_on_queue_full_streak_with_policy(
-                            *streak,
-                            PressureState::Shedding,
-                            backpressure_enabled,
-                        ) {
-                            fairness.remove_flow(cid);
-                            data_route_queue_full_streak.remove(&cid);
-                            reg.unregister(cid).await;
-                            send_close_conn(&tx, cid).await;
-                        }
                     }
                 }
             } else if pt == RPC_SIMPLE_ACK_U32 && body.len() >= 12 {
@@ -534,6 +523,10 @@ pub(crate) async fn reader_loop(
 }
 
 #[cfg(test)]
+#[path = "tests/reader_data_continuity.rs"]
+mod data_continuity;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -544,28 +537,26 @@ mod tests {
 
     use super::{
         MeResponse, RouteResult, WorkerFairnessSnapshot, fairness_retry_delay,
-        is_data_route_queue_full, route_data_with_retry,
+        is_data_route_queue_full, route_data_with_retry, should_close_on_fairshare_result,
         should_close_on_queue_full_streak_with_policy, should_close_on_route_result_for_ack,
-        should_close_on_route_result_for_data, should_schedule_fairness_retry,
+        should_schedule_fairness_retry,
     };
 
     #[test]
-    fn data_route_only_fatal_results_close_immediately() {
-        assert!(!should_close_on_route_result_for_data(RouteResult::Routed));
-        assert!(!should_close_on_route_result_for_data(
+    fn fairshare_data_only_fatal_results_close_immediately() {
+        assert!(!should_close_on_fairshare_result(RouteResult::Routed));
+        assert!(!should_close_on_fairshare_result(
             RouteResult::QueueFullBase
         ));
-        assert!(!should_close_on_route_result_for_data(
+        assert!(!should_close_on_fairshare_result(
             RouteResult::QueueFullHigh
         ));
-        assert!(should_close_on_route_result_for_data(RouteResult::NoConn));
-        assert!(should_close_on_route_result_for_data(
-            RouteResult::ChannelClosed
-        ));
+        assert!(should_close_on_fairshare_result(RouteResult::NoConn));
+        assert!(should_close_on_fairshare_result(RouteResult::ChannelClosed));
     }
 
     #[test]
-    fn data_route_queue_full_uses_starvation_threshold() {
+    fn fairshare_data_queue_full_uses_starvation_threshold() {
         assert!(is_data_route_queue_full(RouteResult::QueueFullBase));
         assert!(is_data_route_queue_full(RouteResult::QueueFullHigh));
         assert!(!is_data_route_queue_full(RouteResult::NoConn));
