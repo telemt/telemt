@@ -61,6 +61,7 @@ impl Default for WorkerFairnessConfig {
 struct FlowEntry {
     fairness: FlowFairnessState,
     queue: VecDeque<QueuedFrame>,
+    draining: bool,
 }
 
 impl FlowEntry {
@@ -68,6 +69,7 @@ impl FlowEntry {
         Self {
             fairness: FlowFairnessState::new(flow_id, worker_id, bucket_id, weight_quanta),
             queue: VecDeque::new(),
+            draining: false,
         }
     }
 }
@@ -518,13 +520,38 @@ impl WorkerFairnessState {
         }
     }
 
+    pub(crate) fn runnable_flows(&self) -> usize {
+        self.active_ring.len()
+    }
+
+    pub(crate) fn has_pending_data(&self, conn_id: u64) -> bool {
+        self.flows
+            .get(&conn_id)
+            .is_some_and(|flow| !flow.queue.is_empty())
+    }
+
+    pub(crate) fn is_draining(&self, conn_id: u64) -> bool {
+        self.flows.get(&conn_id).is_some_and(|flow| flow.draining)
+    }
+
+    /// Move the FIFO out of dispatch but keep its flow slot and byte charges until completion.
+    pub(crate) fn take_peer_close_queue(&mut self, conn_id: u64) -> Option<VecDeque<QueuedFrame>> {
+        let entry = self.flows.get_mut(&conn_id)?;
+        entry.draining = true;
+        if self.active_ring_members.remove(&conn_id) {
+            entry.fairness.in_active_ring = false;
+            self.active_ring.retain(|id| *id != conn_id);
+        }
+        Some(std::mem::take(&mut entry.queue))
+    }
+
     pub(crate) fn remove_flow(&mut self, conn_id: u64) {
         let Some(entry) = self.flows.remove(&conn_id) else {
             return;
         };
-        self.active_ring_members.remove(&conn_id);
-        self.active_ring
-            .retain(|queued_conn_id| *queued_conn_id != conn_id);
+        if self.active_ring_members.remove(&conn_id) {
+            self.active_ring.retain(|id| *id != conn_id);
+        }
         let (was_standing, was_backpressured) = Self::flow_membership(&entry.fairness);
         if was_standing {
             self.standing_flow_count = self.standing_flow_count.saturating_sub(1);
@@ -536,10 +563,7 @@ impl WorkerFairnessState {
         self.bucket_active_flows[entry.fairness.bucket_id] =
             self.bucket_active_flows[entry.fairness.bucket_id].saturating_sub(1);
 
-        let mut reclaimed = 0u64;
-        for frame in entry.queue {
-            reclaimed = reclaimed.saturating_add(frame.queued_bytes());
-        }
+        let reclaimed = entry.fairness.pending_bytes;
         self.total_queued_bytes = self.total_queued_bytes.saturating_sub(reclaimed);
         self.bucket_queued_bytes[entry.fairness.bucket_id] =
             self.bucket_queued_bytes[entry.fairness.bucket_id].saturating_sub(reclaimed);

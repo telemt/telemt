@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
@@ -29,6 +29,7 @@ use super::{ConnRegistry, MeResponse};
 const DATA_ROUTE_MAX_ATTEMPTS: usize = 3;
 const DATA_ROUTE_QUEUE_FULL_STARVATION_THRESHOLD: u8 = 3;
 const FAIRNESS_DRAIN_BUDGET_PER_LOOP: usize = 128;
+const PEER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn should_close_on_fairshare_result(result: RouteResult) -> bool {
     matches!(result, RouteResult::NoConn | RouteResult::ChannelClosed)
@@ -173,7 +174,9 @@ async fn drain_fairness_scheduler(
     route_wait_ms: u64,
     stats: &Stats,
 ) {
-    for _ in 0..FAIRNESS_DRAIN_BUDGET_PER_LOOP {
+    let mut remaining = FAIRNESS_DRAIN_BUDGET_PER_LOOP;
+    while remaining > 0 {
+        remaining -= 1;
         let now = Instant::now();
         let SchedulerDecision::Dispatch(candidate) = fairness.next_decision(now) else {
             break;
@@ -209,6 +212,9 @@ async fn drain_fairness_scheduler(
                 send_close_conn(tx, cid).await;
                 continue;
             }
+            // Give other flows a turn, then read the next RPC before spending another
+            // full pass retrying a stalled flow. Its peer close may already be buffered.
+            remaining = remaining.min(fairness.runnable_flows().saturating_sub(1));
         }
         if action == DispatchAction::CloseFlow || should_close_on_fairshare_result(routed) {
             fairness.remove_flow(cid);
@@ -219,8 +225,41 @@ async fn drain_fairness_scheduler(
     }
 }
 
+async fn handle_peer_close(
+    cid: u64,
+    reg: &ConnRegistry,
+    fairness: &mut WorkerFairnessState,
+    drains: &mut JoinSet<(u64, RouteResult)>,
+) {
+    if fairness.is_draining(cid) {
+        return;
+    }
+    let needs_drain = fairness.has_pending_data(cid)
+        || is_data_route_queue_full(reg.route_nowait(cid, MeResponse::Close).await);
+    if needs_drain && let Some(frames) = fairness.take_peer_close_queue(cid) {
+        let deadline = tokio::time::Instant::now() + PEER_CLOSE_DRAIN_TIMEOUT;
+        if let Some(route) = reg.detach_for_peer_close(cid).await {
+            // One task per retained fairshare slot. Dropping the reader aborts the set
+            // and drops detached senders without signalling a successful close.
+            drains.spawn(async move {
+                let frames = frames.into_iter().map(|frame| (frame.flags, frame.data));
+                let result = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => RouteResult::QueueFullHigh,
+                    result = route.drain(frames) => result,
+                };
+                (cid, result)
+            });
+            return;
+        }
+    } else {
+        reg.unregister(cid).await;
+    }
+    fairness.remove_flow(cid);
+}
+
 pub(crate) async fn reader_loop(
-    mut rd: tokio::io::ReadHalf<TcpStream>,
+    mut rd: impl AsyncReadExt + Unpin,
     dk: [u8; 32],
     mut div: [u8; 16],
     crc_mode: RpcChecksumMode,
@@ -242,6 +281,7 @@ pub(crate) async fn reader_loop(
     let mut raw = enc_leftover;
     let mut expected_seq: i32 = 0;
     let mut data_route_queue_full_streak = HashMap::<u64, u8>::new();
+    let mut peer_close_drains = JoinSet::new();
     let mut tmp = [0u8; 65_536];
     let mut fairness = WorkerFairnessState::new(
         WorkerFairnessConfig {
@@ -264,13 +304,20 @@ pub(crate) async fn reader_loop(
         let fairshare_enabled = route_fairshare_enabled.load(Ordering::Relaxed);
         fairness.set_backpressure_enabled(backpressure_enabled);
         let fairness_has_backlog = should_schedule_fairness_retry(&fairness_snapshot);
-        let backlog_retry_enabled = fairness_has_backlog;
+        let backlog_retry_enabled = fairness_has_backlog && fairness.runnable_flows() > 0;
         let backlog_retry_delay =
             fairness_retry_delay(reader_route_data_wait_ms.load(Ordering::Relaxed));
         let mut retry_only = false;
         let n = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
+            Some(joined) = peer_close_drains.join_next(), if !peer_close_drains.is_empty() => {
+                let (cid, result) = joined.map_err(|_| ProxyError::Proxy("ME peer close task failed".into()))?;
+                report_route_drop(result, stats.as_ref());
+                fairness.remove_flow(cid);
+                apply_fairness_metrics_delta(stats.as_ref(), &mut fairness_snapshot, fairness.snapshot());
+                continue;
+            }
             res = rd.read(&mut tmp) => res.map_err(ProxyError::Io)?,
             _ = tokio::time::sleep(backlog_retry_delay), if backlog_retry_enabled => {
                 retry_only = true;
@@ -369,6 +416,10 @@ pub(crate) async fn reader_loop(
                 let data = body.slice(12..);
                 trace!(cid, flags, len = data.len(), "RPC_PROXY_ANS");
 
+                if !peer_close_drains.is_empty() && fairness.is_draining(cid) {
+                    stats.increment_me_route_drop_no_conn();
+                    continue;
+                }
                 if fairshare_enabled {
                     let admission = fairness.enqueue_data(cid, flags, data, Instant::now());
                     if !matches!(admission, AdmissionDecision::Admit) {
@@ -415,6 +466,10 @@ pub(crate) async fn reader_loop(
                 let cfm = u32::from_le_bytes(body[8..12].try_into().unwrap());
                 trace!(cid, cfm, "RPC_SIMPLE_ACK");
 
+                if !peer_close_drains.is_empty() && fairness.is_draining(cid) {
+                    stats.increment_me_route_drop_no_conn();
+                    continue;
+                }
                 let routed = reg.route_nowait(cid, MeResponse::Ack(cfm)).await;
                 if !matches!(routed, RouteResult::Routed) {
                     match routed {
@@ -437,20 +492,15 @@ pub(crate) async fn reader_loop(
                         send_close_conn(&tx, cid).await;
                     }
                 }
-            } else if pt == RPC_CLOSE_EXT_U32 && body.len() >= 8 {
+            } else if matches!(pt, RPC_CLOSE_EXT_U32 | RPC_CLOSE_CONN_U32) && body.len() >= 8 {
                 let cid = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                debug!(cid, "RPC_CLOSE_EXT from ME");
-                let _ = reg.route_nowait(cid, MeResponse::Close).await;
-                reg.unregister(cid).await;
+                if pt == RPC_CLOSE_EXT_U32 {
+                    debug!(cid, "RPC_CLOSE_EXT from ME");
+                } else {
+                    debug!(cid, "RPC_CLOSE_CONN from ME");
+                }
                 data_route_queue_full_streak.remove(&cid);
-                fairness.remove_flow(cid);
-            } else if pt == RPC_CLOSE_CONN_U32 && body.len() >= 8 {
-                let cid = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                debug!(cid, "RPC_CLOSE_CONN from ME");
-                let _ = reg.route_nowait(cid, MeResponse::Close).await;
-                reg.unregister(cid).await;
-                data_route_queue_full_streak.remove(&cid);
-                fairness.remove_flow(cid);
+                handle_peer_close(cid, reg.as_ref(), &mut fairness, &mut peer_close_drains).await;
             } else if pt == RPC_PING_U32 && body.len() >= 8 {
                 let ping_id = i64::from_le_bytes(body[0..8].try_into().unwrap());
                 trace!(ping_id, "RPC_PING -> RPC_PONG");
@@ -525,6 +575,10 @@ pub(crate) async fn reader_loop(
 #[cfg(test)]
 #[path = "tests/reader_data_continuity.rs"]
 mod data_continuity;
+
+#[cfg(test)]
+#[path = "tests/reader_peer_close.rs"]
+mod peer_close_tests;
 
 #[cfg(test)]
 mod tests {

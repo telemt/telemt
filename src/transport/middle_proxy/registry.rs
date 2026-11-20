@@ -72,6 +72,42 @@ struct RoutingTable {
     byte_budget: DashMap<u64, Arc<Semaphore>>,
 }
 
+/// The original response queue and budget after a peer close stops new routing.
+pub(super) struct DetachedRoute {
+    tx: mpsc::Sender<MeResponse>,
+    byte_budget: Arc<Semaphore>,
+}
+
+impl DetachedRoute {
+    pub(super) async fn drain(
+        self,
+        frames: impl Iterator<Item = (u32, bytes::Bytes)>,
+    ) -> RouteResult {
+        for (flags, data) in frames {
+            let permits = ConnRegistry::route_data_permits(data.len());
+            let acquired = tokio::select! {
+                _ = self.tx.closed() => return RouteResult::ChannelClosed,
+                result = self.byte_budget.clone().acquire_many_owned(permits) => result,
+            };
+            let Ok(permit) = acquired else {
+                return RouteResult::ChannelClosed;
+            };
+            let response = MeResponse::Data {
+                flags,
+                data,
+                route_permit: Some(super::RouteBytePermit::new(permit)),
+            };
+            if self.tx.send(response).await.is_err() {
+                return RouteResult::ChannelClosed;
+            }
+        }
+        match self.tx.send(MeResponse::Close).await {
+            Ok(()) => RouteResult::Routed,
+            Err(_) => RouteResult::ChannelClosed,
+        }
+    }
+}
+
 struct WriterTable {
     map: DashMap<u64, WriterRoute>,
 }
@@ -330,10 +366,14 @@ impl ConnRegistry {
         (id, rx)
     }
 
-    fn remove_route_now(&self, id: u64) {
-        self.routing.map.remove(&id);
-        self.routing.byte_budget.remove(&id);
+    fn remove_route_now(&self, id: u64) -> Option<DetachedRoute> {
+        let tx = self.routing.map.remove(&id);
+        let byte_budget = self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);
+        Some(DetachedRoute {
+            tx: tx?.1,
+            byte_budget: byte_budget?.1,
+        })
     }
 }
 

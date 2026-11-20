@@ -1,7 +1,7 @@
 use super::*;
 use crate::transport::middle_proxy::codec::RpcWriter;
 use crate::transport::middle_proxy::registry::ConnMeta;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio_util::task::AbortOnDropHandle;
@@ -14,7 +14,10 @@ async fn send_data(writer: &mut RpcWriter, id: u64, number: u32) {
     writer.send(&payload).await.unwrap();
 }
 
-async fn receive_data(rx: &mut mpsc::Receiver<MeResponse>, number: u32) -> Arc<Semaphore> {
+pub(super) async fn receive_data(
+    rx: &mut mpsc::Receiver<MeResponse>,
+    number: u32,
+) -> Arc<Semaphore> {
     let Some(MeResponse::Data {
         data,
         route_permit: Some(permit),
