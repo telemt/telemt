@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngExt;
+use tokio::time::{Instant, sleep_until};
 use tracing::warn;
 
 use crate::config::ProxyConfig;
@@ -113,24 +116,23 @@ fn jittered_retry_delay(backoff: Duration) -> Duration {
     Duration::from_millis(rand::rng().random_range(backoff_ms / 2..=backoff_ms))
 }
 
-/// Refresh cadence: exponential retries while any domain still has the default
-/// profile, the regular period once every domain has a fetched one.
+/// Each deadline survives batches run for the other group of domains.
 struct RefreshSchedule {
+    regular_at: Option<Instant>,
+    retry_at: Option<Instant>,
     retry_backoff: Duration,
 }
 
 impl RefreshSchedule {
     fn new() -> Self {
         Self {
+            regular_at: None,
+            retry_at: None,
             retry_backoff: TLS_FRONT_RETRY_INITIAL,
         }
     }
 
-    fn next_delay(&mut self, has_default_profiles: bool) -> Duration {
-        if !has_default_profiles {
-            self.retry_backoff = TLS_FRONT_RETRY_INITIAL;
-            return regular_refresh_delay();
-        }
+    fn next_retry_delay(&mut self) -> Duration {
         let delay = jittered_retry_delay(self.retry_backoff);
         self.retry_backoff = self
             .retry_backoff
@@ -138,27 +140,61 @@ impl RefreshSchedule {
             .min(TLS_FRONT_RETRY_MAX);
         delay
     }
+
+    fn next_deadline(&mut self, now: Instant, has_default_profiles: bool) -> Instant {
+        let regular_at = *self
+            .regular_at
+            .get_or_insert_with(|| now + regular_refresh_delay());
+        if !has_default_profiles {
+            self.retry_at = None;
+            self.retry_backoff = TLS_FRONT_RETRY_INITIAL;
+            return regular_at;
+        }
+        let retry_at = self
+            .retry_at
+            .unwrap_or_else(|| now + self.next_retry_delay());
+        self.retry_at = Some(retry_at);
+        regular_at.min(retry_at)
+    }
+
+    async fn next_batch<'a>(
+        &mut self,
+        cache: &TlsFrontCache,
+        domains: &'a [String],
+    ) -> (Cow<'a, [String]>, &'static str) {
+        loop {
+            let pending = cache.default_profile_domains(domains).await;
+            sleep_until(self.next_deadline(Instant::now(), !pending.is_empty())).await;
+            let now = Instant::now();
+            let retry_due = self.retry_at.take_if(|at| *at <= now).is_some();
+            if self.regular_at.take_if(|at| *at <= now).is_none() {
+                return (Cow::Owned(pending), "TLS emulation retry failed");
+            }
+
+            // A delayed wake can cover both deadlines. Use a single fetch budget.
+            if retry_due || pending.is_empty() {
+                return (Cow::Borrowed(domains), "TLS emulation refresh failed");
+            }
+            if pending.len() == domains.len() {
+                continue;
+            }
+            // Keep the pending domains' original retry time even across a regular refresh.
+            let pending: HashSet<_> = pending.iter().collect();
+            let ready = domains
+                .iter()
+                .filter(|d| !pending.contains(d))
+                .cloned()
+                .collect();
+            return (Cow::Owned(ready), "TLS emulation refresh failed");
+        }
+    }
 }
 
-/// Retries only the domains without a fetched profile, so origins that already
-/// answered are not probed more often than the regular refresh.
 async fn run_refresh_loop(context: TlsFetchContext) {
     let mut schedule = RefreshSchedule::new();
     loop {
-        let pending = context
-            .cache
-            .default_profile_domains(&context.domains)
-            .await;
-        tokio::time::sleep(schedule.next_delay(!pending.is_empty())).await;
-        if pending.is_empty() {
-            context
-                .fetch_all_with_budget("TLS emulation refresh failed")
-                .await;
-        } else {
-            context
-                .fetch_with_budget(&pending, "TLS emulation retry failed")
-                .await;
-        }
+        let (domains, phase) = schedule.next_batch(&context.cache, &context.domains).await;
+        context.fetch_with_budget(&domains, phase).await;
     }
 }
 
@@ -293,6 +329,9 @@ pub(crate) async fn bootstrap_tls_front(
 }
 
 #[cfg(test)]
+mod refresh_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::startup::StartupComponentStatus;
@@ -356,7 +395,7 @@ mod tests {
         let mut schedule = RefreshSchedule::new();
         let expected_backoff_secs = [30, 60, 120, 240, 480, 600, 600];
         for backoff_secs in expected_backoff_secs {
-            let delay = schedule.next_delay(true);
+            let delay = schedule.next_retry_delay();
             let backoff = Duration::from_secs(backoff_secs);
             assert!(
                 delay >= backoff / 2 && delay <= backoff,
@@ -369,14 +408,15 @@ mod tests {
     fn refresh_schedule_returns_to_regular_period_and_resets_backoff() {
         let mut schedule = RefreshSchedule::new();
         for _ in 0..4 {
-            schedule.next_delay(true);
+            schedule.next_retry_delay();
         }
 
-        let regular = schedule.next_delay(false);
+        let now = Instant::now();
+        let regular = schedule.next_deadline(now, false) - now;
         assert!(regular >= Duration::from_secs(4 * 3600));
         assert!(regular <= Duration::from_secs(8 * 3600));
 
-        assert!(schedule.next_delay(true) <= TLS_FRONT_RETRY_INITIAL);
+        assert!(schedule.next_deadline(now, true) - now <= TLS_FRONT_RETRY_INITIAL);
     }
 
     #[test]
