@@ -69,7 +69,7 @@ pub(super) async fn handle(
         } else {
             StatusCode::ACCEPTED
         };
-        return Ok(success_response(status, data, revision));
+        return Ok(sensitive_success_response(status, data, revision));
     }
     if method == Method::POST
         && let Some(base_user) = normalized_path
@@ -111,7 +111,7 @@ pub(super) async fn handle(
         } else {
             StatusCode::ACCEPTED
         };
-        return Ok(success_response(status, data, revision));
+        return Ok(sensitive_success_response(status, data, revision));
     }
     if method == Method::POST
         && let Some(user) = normalized_path
@@ -239,7 +239,7 @@ pub(super) async fn handle(
         } else {
             StatusCode::ACCEPTED
         };
-        return Ok(success_response(status, data, revision));
+        return Ok(sensitive_success_response(status, data, revision));
     }
     if let Some(user) = normalized_path.strip_prefix("/v1/users/")
         && !user.is_empty()
@@ -261,7 +261,11 @@ pub(super) async fn handle(
             )
             .await;
             if let Some(user_info) = users.into_iter().find(|entry| entry.username == user) {
-                return Ok(success_response(StatusCode::OK, user_info, revision));
+                return Ok(sensitive_success_response(
+                    StatusCode::OK,
+                    user_info,
+                    revision,
+                ));
             }
             return Ok(error_response(
                 request_id,
@@ -302,7 +306,7 @@ pub(super) async fn handle(
             } else {
                 StatusCode::ACCEPTED
             };
-            return Ok(success_response(status, data, revision));
+            return Ok(sensitive_success_response(status, data, revision));
         }
         if method == Method::DELETE {
             if api_cfg.read_only {

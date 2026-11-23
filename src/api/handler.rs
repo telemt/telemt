@@ -1,3 +1,4 @@
+use super::http_utils::sensitive_success_response;
 use super::*;
 
 // Read-only fixed API endpoints.
@@ -220,3 +221,6 @@ async fn dispatch(
         }
     }
 }
+
+#[cfg(test)]
+mod cache_tests;

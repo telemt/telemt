@@ -42,14 +42,14 @@ pub(super) async fn create_user_route(
     } else {
         StatusCode::ACCEPTED
     };
-    Ok(success_response(status, data, revision))
+    Ok(sensitive_success_response(status, data, revision))
 }
 
 pub(super) async fn get_config_route(
     shared: &Arc<ApiShared>,
 ) -> Result<Response<Full<Bytes>>, ApiFailure> {
     let (value, revision) = config_edit::read_managed_config(&shared.config_path).await?;
-    Ok(success_response(StatusCode::OK, value, revision))
+    Ok(sensitive_success_response(StatusCode::OK, value, revision))
 }
 
 pub(super) async fn reload_route(

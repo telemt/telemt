@@ -98,7 +98,13 @@ async fn base_path_routes_only_the_exact_prefixed_contract() {
         "/dobry-cola%2Fapi/v1/up",
     ] {
         let response = request(&listener, &runtime, bridge_request(path)).await;
-        let (_, body) = split_response(&response);
+        let (headers, body) = split_response(&response);
+        if path == "/" {
+            assert_eq!(
+                response_header(headers, "cache-control"),
+                "public, max-age=300"
+            );
+        }
         assert_eq!(body, b"<!doctype html><title>decoy</title>");
     }
 

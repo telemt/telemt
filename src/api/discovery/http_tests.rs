@@ -96,6 +96,24 @@ impl Fixture {
         body: Option<&Value>,
         headers: &[(&str, &str)],
     ) -> (u16, String, Value) {
+        let (status, headers, body) = self
+            .request_with_headers(method, path, authorized, body, headers)
+            .await;
+        let allow = headers
+            .get("allow")
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        (status, allow, body)
+    }
+
+    pub(in crate::api) async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        authorized: bool,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> (u16, hyper::HeaderMap, Value) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shared = self.shared.clone();
@@ -128,19 +146,15 @@ impl Fixture {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = request.send().await.unwrap();
+        let mut response = request.send().await.unwrap();
         let status = response.status().as_u16();
-        let allow = response
-            .headers()
-            .get("allow")
-            .map(|value| value.to_str().unwrap().to_owned())
-            .unwrap_or_default();
+        let headers = std::mem::take(response.headers_mut());
         let body = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
-        (status, allow, body)
+        (status, headers, body)
     }
 }
 
