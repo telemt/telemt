@@ -5,6 +5,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
 
 async fn scrape(listen: &str, source: &str, whitelist: &[&str]) -> Vec<u8> {
+    scrape_with_headers(listen, source, whitelist, "").await
+}
+
+async fn scrape_with_headers(
+    listen: &str,
+    source: &str,
+    whitelist: &[&str],
+    extra: &str,
+) -> Vec<u8> {
     let bound = bind(0, Some(listen.to_string()), 128).unwrap();
     let port = bound.listeners[0].0.local_addr().unwrap().port();
     let source: IpAddr = source.parse().unwrap();
@@ -22,7 +31,7 @@ async fn scrape(listen: &str, source: &str, whitelist: &[&str]) -> Vec<u8> {
         control_plane.clone(),
     );
     let result = timeout(Duration::from_secs(5), async {
-        closing_request(connect(port, source).await, "/metrics").await
+        closing_request(connect(port, source).await, "/metrics", extra).await
     })
     .await;
     assert!(control_plane.shutdown(Duration::from_secs(2)).await);
@@ -42,11 +51,11 @@ async fn connect(port: u16, source: IpAddr) -> TcpStream {
     socket.connect(SocketAddr::new(target, port)).await.unwrap()
 }
 
-async fn closing_request(mut stream: TcpStream, path: &str) -> Vec<u8> {
+async fn closing_request(mut stream: TcpStream, path: &str, extra: &str) -> Vec<u8> {
     let mut response = Vec::new();
     // Admission must depend on the socket peer, never on claimed forwarding headers.
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Forwarded-For: 127.0.0.1\r\nForwarded: for=127.0.0.1\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Forwarded-For: 127.0.0.1\r\nForwarded: for=127.0.0.1\r\n{extra}\r\n"
     );
     match stream.write_all(request.as_bytes()).await {
         Ok(()) => {}
@@ -221,8 +230,8 @@ async fn after_activation(listen: &str, path: &str, whitelist: &[&str]) -> (Vec<
         );
         active.store(next);
 
-        let reused = closing_request(stream, path).await;
-        let fresh = closing_request(connect(port, source).await, path).await;
+        let reused = closing_request(stream, path, "").await;
+        let fresh = closing_request(connect(port, source).await, path, "").await;
         (reused, fresh)
     })
     .await;
@@ -259,6 +268,30 @@ async fn still_allowed_mapped_peer_gets_the_new_generation_on_both_connections()
                 let text = std::str::from_utf8(&response).unwrap();
                 assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
                 assert!(text.contains(expected), "expected updated data at {path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_peer_identity_allows_both_mapped_forms_and_ignores_duplicate_headers() {
+    use crate::peer_identity::{MAPPED, TRUST, V4, listeners};
+
+    for (listener, ip) in listeners().await {
+        let listen = SocketAddr::new(listener.local_addr().unwrap().ip(), 0).to_string();
+        let source = ip.to_canonical().to_string();
+        for &(cidrs, allowed) in TRUST {
+            let response = scrape_with_headers(
+                &listen,
+                &source,
+                cidrs,
+                "X-Forwarded-For: 192.0.2.10\r\nForwarded: for=192.0.2.10\r\n",
+            )
+            .await;
+            if cidrs.is_empty() || allowed == Some(ip) || (ip == MAPPED && allowed == Some(V4)) {
+                assert_metrics(&response);
+            } else {
+                assert!(response.is_empty(), "peer={ip} whitelist={cidrs:?}");
             }
         }
     }

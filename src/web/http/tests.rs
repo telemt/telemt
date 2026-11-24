@@ -52,6 +52,8 @@ mod decoy_fasttrack_tests;
 // Base-path routing and credential containment share reference-contract coverage.
 #[path = "base_path_tests.rs"]
 mod base_path_tests;
+#[path = "peer_identity_tests.rs"]
+mod peer_identity_tests;
 // Raw response parsing helpers are shared by the HTTP integration test modules.
 #[path = "response_test_support.rs"]
 mod response_test_support;

@@ -205,6 +205,51 @@ async fn discovery_http_preserves_whitelist_gate() {
 }
 
 #[tokio::test]
+async fn api_peer_identity_ignores_forwarding_headers_and_preserves_auth() {
+    use crate::peer_identity::{TRUST, exchange, listeners, pair};
+
+    let fixture = Fixture::new(false);
+    let base = fixture.shared.active_runtime.load().config();
+    for (listener, ip) in listeners().await {
+        for &(cidrs, allowed) in TRUST {
+            let mut config = (*base).clone();
+            config.server.api.whitelist = cidrs.iter().map(|cidr| cidr.parse().unwrap()).collect();
+            fixture
+                .shared
+                .active_runtime
+                .store(test_runtime_generation(1, config));
+            let admitted = cidrs.is_empty() || allowed == Some(ip);
+            for (auth, extra, status) in [
+                ("Authorization: Bearer discovery-test\r\n", "", 200),
+                (
+                    "Authorization: Bearer discovery-test\r\n",
+                    "X-Forwarded-For: 192.0.2.11\r\n",
+                    200,
+                ),
+                ("", "", 401),
+            ] {
+                let (server, peer, client) = pair(&listener, ip).await;
+                let request = format!(
+                    "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                     X-Forwarded-For: 192.0.2.10\r\nForwarded: for=192.0.2.10\r\n{extra}{auth}\r\n"
+                );
+                let service =
+                    service_fn(|request| handler::handle(request, peer, fixture.shared.clone()));
+                let connection = http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(server), service);
+                let (result, response) = tokio::join!(connection, exchange(client, &request));
+                result.unwrap();
+                let expected = if admitted { status } else { 403 };
+                assert!(
+                    response.starts_with(format!("HTTP/1.1 {expected} ").as_bytes()),
+                    "peer={ip} whitelist={cidrs:?} expected={expected}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn capabilities_http_does_not_wait_for_contended_me_pool() {
     let fixture = Fixture::new(false);
     // Keep the writer alive until after the HTTP response: a blocking sample

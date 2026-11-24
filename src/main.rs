@@ -23,6 +23,9 @@ mod logging;
 mod maestro;
 mod metrics;
 mod network;
+#[cfg(test)]
+#[path = "tests/peer_identity.rs"]
+mod peer_identity;
 mod protocol;
 mod proxy;
 mod quota_state;
