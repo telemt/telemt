@@ -1,5 +1,35 @@
 use super::*;
 
+impl ReplayChecker {
+    /// Simulates elapsed time for committed entries without moving other runtime timers.
+    pub(crate) fn age_entries_for_test(&self, elapsed: Duration) {
+        for shard in self.handshake_shards.iter().chain(&self.tls_shards) {
+            for (timestamp, _, _) in &mut shard.lock().queue {
+                *timestamp -= elapsed;
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_cleanup_has_one_owner_across_overlapping_generations() {
+    let checker = ReplayChecker::new(128, Duration::from_secs(60));
+    let mut old = tokio_test::task::spawn(checker.run_periodic_cleanup());
+    let mut new = tokio_test::task::spawn(checker.run_periodic_cleanup());
+    assert!(old.poll().is_pending());
+    assert!(new.poll().is_pending());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(old.poll().is_pending());
+    assert!(new.poll().is_pending());
+    assert_eq!(checker.stats().total_cleanups, 1);
+
+    drop(old);
+    assert!(new.poll().is_pending());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(new.poll().is_pending());
+    assert_eq!(checker.stats().total_cleanups, 2);
+}
+
 #[test]
 fn committed_and_pending_entries_share_one_shard_capacity() {
     let capacity = NonZeroUsize::new(2).unwrap();

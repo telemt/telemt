@@ -57,6 +57,7 @@ pub(crate) async fn prepare_runtime(
     traffic_limiter: Arc<TrafficLimiter>,
     direct_buffer_budget: Arc<DirectBufferBudget>,
     max_connections: Arc<Semaphore>,
+    reusable_replay_checker: Option<Arc<ReplayChecker>>,
 ) -> Result<PreparedRuntime, String> {
     let user_admission_epoch = user_admission.epoch();
     config
@@ -168,10 +169,13 @@ pub(crate) async fn prepare_runtime(
     }
 
     let config = Arc::new(config);
-    let replay_checker = Arc::new(ReplayChecker::new(
-        config.access.replay_check_len,
-        Duration::from_secs(config.access.replay_window_secs),
-    ));
+    // Sharing preserves original timestamps and in-flight TLS claims during drain.
+    let replay_checker = reusable_replay_checker.unwrap_or_else(|| {
+        Arc::new(ReplayChecker::new(
+            config.access.replay_check_len,
+            Duration::from_secs(config.access.replay_window_secs),
+        ))
+    });
     let buffer_pool = Arc::new(BufferPool::with_config(64 * 1024, 4096));
     let (config_watcher_activation, config_watcher_activation_rx) = watch::channel(false);
     let watches = runtime_tasks::spawn_runtime_tasks(

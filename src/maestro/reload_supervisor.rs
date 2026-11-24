@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::config::ProxyConfig;
 use crate::conntrack_control::FirewallAuthority;
 use crate::stats::QuotaStore;
 use crate::tls_front::cache::TlsFullCertBudget;
@@ -166,13 +167,17 @@ impl ReloadSupervisor {
         let old_runtime = self.active_runtime.load_full();
         self.control
             .record_source_generation(command.reload_id, old_runtime.id);
-        let resolved = match resolve_reload_config(&old_runtime.config(), &command.config) {
+        let current = old_runtime.config();
+        let resolved = match resolve_reload_config(&current, &command.config) {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.control.fail(command.reload_id, error).await;
                 return;
             }
         };
+        let replay_checker = compatible_replay_policy(&current, &resolved.effective)
+            .then(|| old_runtime.replay_checker.clone());
+        drop(current);
         self.control
             .set_deferred_fields(command.reload_id, resolved.deferred_process_fields.clone())
             .await;
@@ -190,6 +195,7 @@ impl ReloadSupervisor {
             old_runtime.proxy_shared.traffic_limiter.clone(),
             old_runtime.proxy_shared.direct_buffer_budget.clone(),
             old_runtime.max_connections.clone(),
+            replay_checker,
         )
         .await
         {
@@ -446,6 +452,22 @@ impl ReloadSupervisor {
             .succeed(command.reload_id, new_runtime.id)
             .await;
     }
+}
+
+fn compatible_replay_policy(current: &ProxyConfig, candidate: &ProxyConfig) -> bool {
+    let old = &current.access;
+    let new = &candidate.access;
+    // Replay keys are shared by all users and carry no credential identity.
+    // A partial credential match cannot safely transfer a subset of the cache.
+    old.replay_check_len == new.replay_check_len
+        && old.replay_window_secs == new.replay_window_secs
+        && old.ignore_time_skew == new.ignore_time_skew
+        && old.users.len() == new.users.len()
+        && old.users.keys().all(|user| {
+            current
+                .runtime_user_credential_id(user)
+                .is_some_and(|id| candidate.runtime_user_credential_id(user) == Some(id))
+        })
 }
 
 #[cfg(test)]

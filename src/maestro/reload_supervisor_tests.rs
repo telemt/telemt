@@ -439,3 +439,6 @@ async fn quiesce_activates_a_reserved_write_exactly_once() {
     active.stop_sessions().await;
     active.stop_background_tasks().await;
 }
+
+#[path = "reload_supervisor_replay_tests.rs"]
+mod replay_tests;
