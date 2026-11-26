@@ -57,6 +57,7 @@ async fn fixture(request: ReloadRequest) -> ReloadFixture {
         active_runtime,
         control: control.clone(),
         commands,
+        shutdown: CancellationToken::new(),
         config_path: PathBuf::new(),
         quota_store: Arc::new(QuotaStore::default()),
         tls_full_cert_budget: Arc::new(crate::tls_front::cache::TlsFullCertBudget::new()),
@@ -394,14 +395,16 @@ async fn quiesce_joins_after_reservation_was_already_dropped() {
     assert_eq!(active_runtime.load().id, 1);
 }
 
+const QUIESCE_CONFIG: &str = concat!(
+    "[general]\nuse_middle_proxy = false\nmiddle_proxy_nat_probe = false\n",
+    "beobachten = false\n[censorship]\ntls_emulation = false\n",
+);
+
 #[tokio::test(start_paused = true)]
 async fn quiesce_activates_a_reserved_write_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let body = concat!(
-        "[general]\nuse_middle_proxy = false\nmiddle_proxy_nat_probe = false\n",
-        "beobachten = false\n[censorship]\ntls_emulation = false\n",
-    );
+    let body = QUIESCE_CONFIG;
     let config: ProxyConfig = toml::from_str(body).unwrap();
     let revision =
         crate::config::observation::source_revision(&[(path.clone(), body.into())].into());
@@ -438,6 +441,96 @@ async fn quiesce_activates_a_reserved_write_exactly_once() {
     assert_eq!(active.id, 2);
     active.stop_sessions().await;
     active.stop_background_tasks().await;
+}
+
+async fn wait_for_phase(control: &ReloadControl, id: u64, phase: ReloadPhase) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = control.status(id).await.unwrap();
+            if status.state == phase {
+                assert!(status.warnings.is_empty());
+                return;
+            }
+            assert!(matches!(
+                status.state,
+                ReloadPhase::Accepted
+                    | ReloadPhase::Preparing
+                    | ReloadPhase::Activating
+                    | ReloadPhase::Draining
+            ));
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reload did not reach the expected phase");
+}
+
+#[tokio::test]
+async fn quiesce_preempts_long_drain_and_retires_old_pool_once() {
+    use crate::transport::middle_proxy::admission_test_support::IdlePoolFixture;
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, QUIESCE_CONFIG).unwrap();
+    let config = Arc::new(toml::from_str(QUIESCE_CONFIG).unwrap());
+    let revision = crate::config::observation::source_revision(
+        &[(path.clone(), QUIESCE_CONFIG.into())].into(),
+    );
+    let (handle, active) = spawn_for_quiesce(path);
+    let control = handle.control.clone();
+    let old = active.load_full();
+    let pool = IdlePoolFixture::new(true).await.pool();
+    *old.me_pool_runtime.write().await = Some(pool.clone());
+    let (ready, started) = oneshot::channel();
+    let (keep_open, session) = oneshot::channel::<()>();
+    assert!(old.spawn_session(async move {
+        ready.send(()).unwrap();
+        session.await.unwrap();
+    }));
+    started.await.unwrap();
+
+    let request = ReloadRequest {
+        mode: ReloadMode::Drain,
+        timeout_secs: Some(3_600),
+        ..ReloadRequest::default()
+    };
+    let accepted = control.submit(config, revision, request).await.unwrap();
+    wait_for_phase(&control, accepted.reload_id, ReloadPhase::Draining).await;
+    let committed = active.load_full();
+    assert_eq!(committed.id, 2);
+
+    // Let file-backed preparation finish before switching to virtual time.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert!(!keep_open.is_closed());
+    assert_eq!(pool.shutdown_calls_for_test(), 0);
+    assert_eq!(control.in_progress().await, Some(accepted.reload_id));
+
+    // Session stop, background stop and ME shutdown each have a five-second budget.
+    let manager = tokio::time::timeout(Duration::from_secs(15), handle.quiesce())
+        .await
+        .expect("shutdown waited for the reload drain deadline");
+    assert!(keep_open.is_closed());
+    assert!(!old.spawn_session(async {}));
+    assert_eq!(pool.shutdown_calls_for_test(), 1);
+    assert!(pool.register_connection().await.is_none());
+    assert!(Arc::ptr_eq(&active.load_full(), &committed));
+    assert!(committed.spawn_session(async {}));
+    assert!(control.in_progress().await.is_none());
+    let status = control.status(accepted.reload_id).await.unwrap();
+    assert_eq!(status.state, ReloadPhase::Succeeded);
+    assert!(status.finished_at_epoch_secs.is_some());
+    assert!(status.warnings.is_empty());
+    let observed = control.observation().unwrap().unwrap();
+    assert_eq!(observed.activated_generation, Some(committed.id));
+    assert_eq!(observed.retiring_generation, Some(old.id));
+    assert_eq!(observed.retirement, Some("retired"));
+
+    manager.lock().await.shutdown().await.unwrap();
+    committed.stop_sessions().await;
+    committed.stop_background_tasks().await;
 }
 
 #[path = "reload_supervisor_replay_tests.rs"]

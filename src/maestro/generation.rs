@@ -166,6 +166,13 @@ impl RuntimeTaskScope {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SessionDrainOutcome {
+    Drained,
+    TimedOut,
+    Shutdown,
+}
+
 /// Runtime-owned data plane and control-plane dependencies for one generation.
 pub(crate) struct RuntimeGeneration {
     pub(crate) id: u64,
@@ -306,22 +313,28 @@ impl RuntimeGeneration {
         self.session_admission.close();
     }
 
-    /// Waits for registered sessions and cancels them when the deadline expires.
-    pub(crate) async fn drain_sessions(&self, timeout: Duration) -> bool {
+    /// Cancels remaining sessions on drain timeout or process shutdown.
+    pub(super) async fn drain_sessions(
+        &self,
+        timeout: Duration,
+        shutdown: &CancellationToken,
+    ) -> SessionDrainOutcome {
         self.stop_accepting_sessions();
         let mut cancellation_guard = SessionDrainCancellationGuard::new(self);
         self.session_admission.wait_for_registrations().await;
         self.sessions.close();
-        if tokio::time::timeout(timeout, self.sessions.wait())
-            .await
-            .is_ok()
-        {
-            cancellation_guard.disarm();
-            return true;
-        }
+        let outcome = tokio::select! {
+            biased;
+            _ = self.sessions.wait() => SessionDrainOutcome::Drained,
+            _ = tokio::time::sleep(timeout) => SessionDrainOutcome::TimedOut,
+            _ = shutdown.cancelled() => SessionDrainOutcome::Shutdown,
+        };
         cancellation_guard.disarm();
-        self.stop_sessions().await;
-        false
+        // Once cancellation starts, a later shutdown must not restart the stop budget.
+        if outcome != SessionDrainOutcome::Drained {
+            self.stop_sessions().await;
+        }
+        outcome
     }
 
     fn begin_stop_sessions(&self) {

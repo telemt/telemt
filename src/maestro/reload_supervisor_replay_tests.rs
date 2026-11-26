@@ -17,28 +17,6 @@ replay_window_secs = 60
 alice = "00112233445566778899aabbccddeeff"
 "#;
 
-async fn wait_for_phase(control: &ReloadControl, id: u64, phase: ReloadPhase) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let status = control.status(id).await.unwrap();
-            if status.state == phase {
-                assert!(status.warnings.is_empty());
-                return;
-            }
-            assert!(matches!(
-                status.state,
-                ReloadPhase::Accepted
-                    | ReloadPhase::Preparing
-                    | ReloadPhase::Activating
-                    | ReloadPhase::Draining
-            ));
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("reload did not reach the expected phase");
-}
-
 async fn reload(control: &ReloadControl, path: &Path, mode: ReloadMode) -> u64 {
     let body = std::fs::read_to_string(path).unwrap();
     let config = Arc::new(toml::from_str::<ProxyConfig>(&body).unwrap());

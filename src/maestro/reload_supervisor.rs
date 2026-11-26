@@ -14,7 +14,7 @@ use crate::stats::QuotaStore;
 use crate::tls_front::cache::TlsFullCertBudget;
 use crate::web::trace::WebTraceStore;
 
-use super::generation::{RuntimeGeneration, RuntimeWatchState};
+use super::generation::{RuntimeGeneration, RuntimeWatchState, SessionDrainOutcome};
 use super::listeners::{ListenerManager, PreparedListenerTransition};
 use super::reload::{
     ReloadCommand, ReloadCommandReceiver, ReloadControl, ReloadFailurePolicy, ReloadMode,
@@ -27,6 +27,7 @@ pub(crate) struct ReloadSupervisor {
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     control: ReloadControl,
     commands: ReloadCommandReceiver,
+    shutdown: CancellationToken,
     config_path: PathBuf,
     quota_store: Arc<QuotaStore>,
     tls_full_cert_budget: Arc<TlsFullCertBudget>,
@@ -47,7 +48,7 @@ pub(crate) struct ReloadSupervisorHandle {
 }
 
 impl ReloadSupervisorHandle {
-    /// Stops new submissions and waits for the accepted reload to finish.
+    /// Stops submissions and shortens the old session drain while awaiting retirement.
     pub(crate) async fn quiesce(self) -> Arc<Mutex<ListenerManager>> {
         self.control.begin_shutdown().await;
         self.shutdown.cancel();
@@ -112,10 +113,12 @@ impl ReloadSupervisor {
         conntrack_firewall: Option<FirewallAuthority>,
     ) -> ReloadSupervisorHandle {
         let listener_manager = Arc::new(Mutex::new(listener_manager));
+        let shutdown = CancellationToken::new();
         let supervisor = Self {
             active_runtime,
             control,
             commands,
+            shutdown: shutdown.clone(),
             config_path,
             quota_store,
             tls_full_cert_budget,
@@ -127,8 +130,7 @@ impl ReloadSupervisor {
             conntrack_firewall,
         };
         let control = supervisor.control.clone();
-        let shutdown = CancellationToken::new();
-        let join = tokio::spawn(supervisor.run(shutdown.clone()));
+        let join = tokio::spawn(supervisor.run());
         ReloadSupervisorHandle {
             control,
             shutdown,
@@ -137,11 +139,11 @@ impl ReloadSupervisor {
         }
     }
 
-    async fn run(mut self, shutdown: CancellationToken) {
+    async fn run(mut self) {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => {
+                _ = self.shutdown.cancelled() => {
                     // Closing makes recv finish even with live senders if a config
                     // write fails and releases its permit without sending a command.
                     self.commands.close();
@@ -426,7 +428,9 @@ impl ReloadSupervisor {
                         .timeout_secs
                         .expect("validated drain request must carry timeout_secs"),
                 );
-                if !replaced.drain_sessions(timeout).await {
+                if replaced.drain_sessions(timeout, &self.shutdown).await
+                    == SessionDrainOutcome::TimedOut
+                {
                     let warning = format!(
                         "generation {} exceeded drain timeout; remaining sessions were cancelled",
                         replaced.id

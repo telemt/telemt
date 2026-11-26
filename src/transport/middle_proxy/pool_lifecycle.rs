@@ -89,6 +89,8 @@ pub(super) struct MePoolLifecycle {
     cleanup_tasks: TaskTracker,
     cleanup_started: AtomicBool,
     shutdown_started: AtomicBool,
+    #[cfg(test)]
+    shutdown_calls: AtomicUsize,
 }
 
 impl MePoolLifecycle {
@@ -103,6 +105,8 @@ impl MePoolLifecycle {
             cleanup_tasks: TaskTracker::new(),
             cleanup_started: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown_calls: AtomicUsize::new(0),
         }
     }
 
@@ -238,6 +242,8 @@ impl MePoolLifecycle {
 
     /// Joins producers, writers, and cleanup ownership under one deadline.
     pub(super) async fn shutdown_pool(&self, pool: &Arc<MePool>, timeout: Duration) -> bool {
+        #[cfg(test)]
+        self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + timeout;
         self.begin_shutdown();
         pool.set_runtime_ready(false);
@@ -296,6 +302,11 @@ impl MePool {
     /// Closes ME task admission and joins pool-owned producers and writers.
     pub(crate) async fn shutdown_until(self: &Arc<Self>, timeout: Duration) -> bool {
         self.lifecycle.shutdown_pool(self, timeout).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_calls_for_test(&self) -> usize {
+        self.lifecycle.shutdown_calls.load(Ordering::Relaxed)
     }
 
     /// Terminally closes ME task admission without waiting for asynchronous teardown.
