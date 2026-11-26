@@ -280,7 +280,7 @@ async fn http_preview_watcher_and_reload_keep_diagnostics_pending_until_activati
     .unwrap();
     let config = Arc::new(ProxyConfig::load(&fixture.shared.config_path).unwrap());
     let (control, mut commands) = ReloadControl::channel(1);
-    Arc::get_mut(&mut fixture.shared).unwrap().reload_control = control;
+    fixture.process_mut().reload_control = control;
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
     let (activation, activated) = watch::channel(false);

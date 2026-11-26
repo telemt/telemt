@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 
-use crate::api::{ApiRuntimeState, ApiShared, events::ApiEventStore, handler};
+use crate::api::{ApiProcess, ApiRuntimeState, ApiShared, events::ApiEventStore, handler};
 use crate::config::{ApiGrayAction, ProxyConfig};
 use crate::maestro::{
     control_plane::ProcessControlPlane, generation::test_runtime_generation, reload::ReloadControl,
@@ -37,12 +37,7 @@ impl Fixture {
             "127.0.0.1/32".parse().unwrap()
         }];
         let runtime = test_runtime_generation(1, config.clone());
-        let shared = ApiShared {
-            runtime_generation: runtime.id,
-            stats: runtime.stats.clone(),
-            ip_tracker: runtime.ip_tracker.clone(),
-            me_pool: runtime.me_pool_runtime.clone(),
-            upstream_manager: runtime.upstream_manager.clone(),
+        let process = Arc::new(ApiProcess {
             config_path,
             quota_state: QuotaStateOwner::new(
                 directory.path().join("quota.json"),
@@ -65,18 +60,22 @@ impl Fixture {
                 admission_open: AtomicBool::new(true),
             }),
             startup_tracker: Arc::new(crate::startup::StartupTracker::new(0)),
-            route_runtime: runtime.route_runtime.clone(),
-            proxy_shared: runtime.proxy_shared.clone(),
             reload_control: ReloadControl::channel(1).0,
-            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime)),
+            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime.clone())),
             web_trace: crate::web::trace::WebTraceStore::new(config.web.debug, &config.web.limits),
             web_runtime_rx: crate::web::control::WebRuntimeControl::new().subscribe(),
             control_plane: ProcessControlPlane::new(),
-        };
+        });
+        let shared = process.for_runtime(&runtime);
         Self {
             _directory: directory,
             shared: Arc::new(shared),
         }
+    }
+
+    pub(in crate::api) fn process_mut(&mut self) -> &mut ApiProcess {
+        let shared = Arc::get_mut(&mut self.shared).unwrap();
+        Arc::get_mut(&mut shared.process).unwrap()
     }
 
     pub(in crate::api) async fn request(
@@ -116,7 +115,7 @@ impl Fixture {
     ) -> (u16, hyper::HeaderMap, Value) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let shared = self.shared.clone();
+        let shared = self.shared.process.clone();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             http1::Builder::new()
@@ -233,8 +232,9 @@ async fn api_peer_identity_ignores_forwarding_headers_and_preserves_auth() {
                     "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
                      X-Forwarded-For: 192.0.2.10\r\nForwarded: for=192.0.2.10\r\n{extra}{auth}\r\n"
                 );
-                let service =
-                    service_fn(|request| handler::handle(request, peer, fixture.shared.clone()));
+                let service = service_fn(|request| {
+                    handler::handle(request, peer, fixture.shared.process.clone())
+                });
                 let connection = http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(server), service);
                 let (result, response) = tokio::join!(connection, exchange(client, &request));

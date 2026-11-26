@@ -299,7 +299,7 @@ async fn known_source_default_inheritance_and_runtime_derived_provenance() {
 async fn reload_metadata_distinguishes_acceptance_failure_and_rollback_without_raw_errors() {
     let (mut fixture, _sender) = fixture("", true).await;
     let (control, mut commands) = ReloadControl::channel(1);
-    Arc::get_mut(&mut fixture.shared).unwrap().reload_control = control.clone();
+    fixture.process_mut().reload_control = control.clone();
     let revision = inspect(&fixture, None).await["desired_revision"]
         .as_str()
         .unwrap()

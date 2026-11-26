@@ -11,7 +11,7 @@ mod user_routes;
 pub(super) async fn handle(
     req: Request<Incoming>,
     peer: SocketAddr,
-    shared: Arc<ApiShared>,
+    shared: Arc<ApiProcess>,
 ) -> Result<Response<Full<Bytes>>, IoError> {
     let runtime = shared.active_runtime.load_full();
     let previous_cache_generation = shared.cache_generation.swap(runtime.id, Ordering::AcqRel);

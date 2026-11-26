@@ -354,7 +354,7 @@ async fn source_deny_watcher_retains_rules_and_preserves_quota_usage() {
     runtime.stats.load_user_quota_state("alice", 12345, 6789);
     let stats = runtime.stats.clone();
     let quota_path = fixture.shared.quota_state.path().to_path_buf();
-    Arc::get_mut(&mut fixture.shared).unwrap().quota_state =
+    fixture.process_mut().quota_state =
         crate::quota_state::QuotaStateOwner::new(quota_path.clone(), stats.quota_store());
     let checkpoint_before = std::fs::read(&quota_path).ok();
     fixture.shared.active_runtime.store(runtime);

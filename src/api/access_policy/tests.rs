@@ -434,7 +434,7 @@ async fn watcher_publishes_policy_without_quota_reset_or_session_cancellation() 
     runtime.stats.increment_user_curr_connects("alice");
     let stats = runtime.stats.clone();
     let quota_path = fixture.shared.quota_state.path().to_path_buf();
-    Arc::get_mut(&mut fixture.shared).unwrap().quota_state =
+    fixture.process_mut().quota_state =
         crate::quota_state::QuotaStateOwner::new(quota_path.clone(), stats.quota_store());
     let checkpoint_before = std::fs::read(&quota_path).ok();
     fixture.shared.active_runtime.store(runtime);
