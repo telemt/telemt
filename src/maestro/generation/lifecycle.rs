@@ -179,10 +179,11 @@ mod tests {
             );
             assert!(generation.session_cancel.is_cancelled());
             shutdown.cancel();
-            let outcome = tokio::time::timeout(Duration::from_secs(2), drain)
+            let result = tokio::time::timeout(Duration::from_secs(2), drain)
                 .await
                 .expect("shutdown restarted the session stop deadline");
-            assert_eq!(outcome, expected);
+            assert_eq!(result.outcome, expected);
+            assert!(!result.sessions_stopped);
         }
     }
 }

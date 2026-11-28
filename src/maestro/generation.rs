@@ -158,11 +158,13 @@ impl RuntimeTaskScope {
         self.tracker.close();
     }
 
-    /// Cancels the scope and waits within the bounded background-task budget.
-    pub(crate) async fn stop(&self) {
+    /// Cancels the scope and returns whether its tasks finished within the stop budget.
+    pub(crate) async fn stop(&self) -> bool {
         self.begin_stop();
         self.admission.wait_for_registrations().await;
-        let _ = tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, self.tracker.wait()).await;
+        tokio::time::timeout(BACKGROUND_STOP_TIMEOUT, self.tracker.wait())
+            .await
+            .is_ok()
     }
 }
 
@@ -171,6 +173,13 @@ pub(super) enum SessionDrainOutcome {
     Drained,
     TimedOut,
     Shutdown,
+}
+
+/// The graceful drain deadline and the subsequent cancellation budget are independent.
+#[derive(Debug)]
+pub(super) struct SessionDrainResult {
+    pub(super) outcome: SessionDrainOutcome,
+    pub(super) sessions_stopped: bool,
 }
 
 /// Runtime-owned data plane and control-plane dependencies for one generation.
@@ -318,7 +327,7 @@ impl RuntimeGeneration {
         &self,
         timeout: Duration,
         shutdown: &CancellationToken,
-    ) -> SessionDrainOutcome {
+    ) -> SessionDrainResult {
         self.stop_accepting_sessions();
         let mut cancellation_guard = SessionDrainCancellationGuard::new(self);
         self.session_admission.wait_for_registrations().await;
@@ -331,10 +340,16 @@ impl RuntimeGeneration {
         };
         cancellation_guard.disarm();
         // Once cancellation starts, a later shutdown must not restart the stop budget.
-        if outcome != SessionDrainOutcome::Drained {
-            self.stop_sessions().await;
+        let sessions_stopped = match outcome {
+            SessionDrainOutcome::Drained => true,
+            SessionDrainOutcome::TimedOut | SessionDrainOutcome::Shutdown => {
+                self.stop_sessions().await
+            }
+        };
+        SessionDrainResult {
+            outcome,
+            sessions_stopped,
         }
-        outcome
     }
 
     fn begin_stop_sessions(&self) {
@@ -343,16 +358,18 @@ impl RuntimeGeneration {
         self.sessions.close();
     }
 
-    /// Cancels all sessions and waits within the bounded session-stop budget.
-    pub(crate) async fn stop_sessions(&self) {
+    /// Cancels all sessions and returns whether they finished within the stop budget.
+    pub(crate) async fn stop_sessions(&self) -> bool {
         self.begin_stop_sessions();
         self.session_admission.wait_for_registrations().await;
-        let _ = tokio::time::timeout(SESSION_STOP_TIMEOUT, self.sessions.wait()).await;
+        tokio::time::timeout(SESSION_STOP_TIMEOUT, self.sessions.wait())
+            .await
+            .is_ok()
     }
 
-    /// Stops all background tasks owned by this generation.
-    pub(crate) async fn stop_background_tasks(&self) {
-        self.background_tasks.stop().await;
+    /// Returns whether the generation's background tasks finished within the stop budget.
+    pub(crate) async fn stop_background_tasks(&self) -> bool {
+        self.background_tasks.stop().await
     }
 
     /// Terminally stops the generation's Middle-End task and writer scope.
@@ -361,6 +378,11 @@ impl RuntimeGeneration {
             return true;
         };
         pool.shutdown_until(timeout).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn task_trackers_for_test(&self) -> (&TaskTracker, &TaskTracker) {
+        (&self.sessions, &self.background_tasks.tracker)
     }
 }
 

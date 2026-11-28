@@ -535,3 +535,6 @@ async fn quiesce_preempts_long_drain_and_retires_old_pool_once() {
 
 #[path = "reload_supervisor_replay_tests.rs"]
 mod replay_tests;
+
+#[path = "reload_supervisor_retirement_tests.rs"]
+mod retirement_tests;

@@ -309,6 +309,11 @@ impl MePool {
         self.lifecycle.shutdown_calls.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn writer_tracker_for_test(&self) -> &TaskTracker {
+        &self.lifecycle.writer_tasks
+    }
+
     /// Terminally closes ME task admission without waiting for asynchronous teardown.
     pub(crate) fn begin_shutdown(&self) {
         self.lifecycle.begin_shutdown();

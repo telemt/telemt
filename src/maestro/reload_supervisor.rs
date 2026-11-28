@@ -23,6 +23,8 @@ use super::reload::{
 use super::runtime_build::{PreparedRuntime, prepare_runtime, resolve_reload_config};
 use super::runtime_tasks::RuntimeLogFilter;
 
+const MIDDLE_END_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) struct ReloadSupervisor {
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     control: ReloadControl,
@@ -85,14 +87,10 @@ fn revision_gate_action(
     }
 }
 
-async fn stop_background_and_middle_end(generation: &RuntimeGeneration) -> bool {
-    generation.stop_background_tasks().await;
-    !generation.stop_middle_end(Duration::from_secs(5)).await
-}
-
 async fn cleanup_candidate(generation: &RuntimeGeneration) -> bool {
     generation.stop_sessions().await;
-    stop_background_and_middle_end(generation).await
+    generation.stop_background_tasks().await;
+    !generation.stop_middle_end(MIDDLE_END_STOP_TIMEOUT).await
 }
 
 impl ReloadSupervisor {
@@ -414,10 +412,8 @@ impl ReloadSupervisor {
             "Runtime generation activated"
         );
 
-        match command.request.mode {
-            ReloadMode::Instant => {
-                replaced.stop_sessions().await;
-            }
+        let sessions_stopped = match command.request.mode {
+            ReloadMode::Instant => replaced.stop_sessions().await,
             ReloadMode::Drain => {
                 self.control
                     .mark_phase(command.reload_id, ReloadPhase::Draining)
@@ -428,9 +424,8 @@ impl ReloadSupervisor {
                         .timeout_secs
                         .expect("validated drain request must carry timeout_secs"),
                 );
-                if replaced.drain_sessions(timeout, &self.shutdown).await
-                    == SessionDrainOutcome::TimedOut
-                {
+                let drain = replaced.drain_sessions(timeout, &self.shutdown).await;
+                if drain.outcome == SessionDrainOutcome::TimedOut {
                     let warning = format!(
                         "generation {} exceeded drain timeout; remaining sessions were cancelled",
                         replaced.id
@@ -438,17 +433,24 @@ impl ReloadSupervisor {
                     warn!(reload_id = command.reload_id, warning = %warning);
                     self.control.add_warning(command.reload_id, warning).await;
                 }
+                drain.sessions_stopped
             }
-        }
+        };
 
-        let retirement_timed_out = stop_background_and_middle_end(&replaced).await;
+        let background_stopped = replaced.stop_background_tasks().await;
+        let me_stopped = replaced.stop_middle_end(MIDDLE_END_STOP_TIMEOUT).await;
+        // The retirement field reports only the Middle-End lifecycle result.
         self.control
-            .record_retirement(command.reload_id, retirement_timed_out);
-        if retirement_timed_out {
-            let warning = format!(
-                "generation {} Middle-End lifecycle shutdown timed out",
-                replaced.id
-            );
+            .record_retirement(command.reload_id, !me_stopped);
+        for (stopped, scope) in [
+            (sessions_stopped, "session"),
+            (background_stopped, "background task"),
+            (me_stopped, "Middle-End lifecycle"),
+        ] {
+            if stopped {
+                continue;
+            }
+            let warning = format!("generation {} {scope} shutdown timed out", replaced.id);
             warn!(reload_id = command.reload_id, warning = %warning);
             self.control.add_warning(command.reload_id, warning).await;
         }
