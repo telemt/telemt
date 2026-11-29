@@ -204,6 +204,7 @@ pub(crate) struct RuntimeGeneration {
     sessions: TaskTracker,
     session_cancel: CancellationToken,
     session_admission: SessionAdmission,
+    session_admission_closed: Notify,
 }
 
 impl RuntimeGeneration {
@@ -249,6 +250,7 @@ impl RuntimeGeneration {
             sessions: TaskTracker::new(),
             session_cancel: CancellationToken::new(),
             session_admission: SessionAdmission::new(),
+            session_admission_closed: Notify::new(),
         })
     }
 
@@ -317,9 +319,22 @@ impl RuntimeGeneration {
         Ok(())
     }
 
-    /// Closes admission while preserving already registered sessions.
+    /// Releases pending accepts while preserving registered sessions for drain.
     pub(crate) fn stop_accepting_sessions(&self) {
         self.session_admission.close();
+        self.session_admission_closed.notify_waiters();
+    }
+
+    pub(super) fn is_session_admission_closed(&self) -> bool {
+        self.session_admission.state.load(Ordering::Acquire) & SESSION_ADMISSION_CLOSED != 0
+    }
+
+    pub(super) async fn wait_for_session_admission_close(&self) {
+        // Subscribe before checking the fence so a concurrent close cannot be missed.
+        let closed = self.session_admission_closed.notified();
+        if !self.is_session_admission_closed() {
+            closed.await;
+        }
     }
 
     /// Cancels remaining sessions on drain timeout or process shutdown.

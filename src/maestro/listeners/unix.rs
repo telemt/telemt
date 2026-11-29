@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
+use super::accept::{PermitWait, wait_for_permit};
 use crate::maestro::generation::RuntimeGeneration;
 
 pub(super) struct UnixAcceptHandle {
@@ -38,39 +39,22 @@ async fn run_unix_accept_loop(
                 }
                 let config = runtime.config();
                 let timeout_ms = config.server.accept_permit_timeout_ms;
-                let acquire = runtime.max_connections.clone().acquire_owned();
-                let permit = if timeout_ms == 0 {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => return,
-                        permit = acquire => match permit {
-                            Ok(permit) => permit,
-                            Err(_) => {
-                                error!("Connection limiter is closed");
-                                return;
-                            }
-                        }
+                let permit = match wait_for_permit(&runtime, &cancellation, timeout_ms).await {
+                    PermitWait::Acquired(permit) => permit,
+                    PermitWait::TimedOut => {
+                        runtime.stats.increment_accept_permit_timeout_total();
+                        debug!(
+                            timeout_ms,
+                            "Dropping accepted Unix connection: permit wait timeout"
+                        );
+                        continue;
                     }
-                } else {
-                    match tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => return,
-                        result = tokio::time::timeout(Duration::from_millis(timeout_ms), acquire) => result,
-                    } {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_)) => {
-                            error!("Connection limiter is closed");
-                            return;
-                        }
-                        Err(_) => {
-                            runtime.stats.increment_accept_permit_timeout_total();
-                            debug!(
-                                timeout_ms,
-                                "Dropping accepted Unix connection: permit wait timeout"
-                            );
-                            continue;
-                        }
+                    PermitWait::Closed => {
+                        error!("Connection limiter is closed");
+                        return;
                     }
+                    PermitWait::Cancelled => return,
+                    PermitWait::Retired => continue,
                 };
 
                 let connection_id = connection_counter.fetch_add(1, Ordering::Relaxed);

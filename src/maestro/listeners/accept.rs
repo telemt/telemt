@@ -34,39 +34,33 @@ pub(super) struct ListenerSlot {
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
 }
 
-enum PermitWait {
+pub(super) enum PermitWait {
     Acquired(OwnedSemaphorePermit),
     TimedOut,
     Closed,
     Cancelled,
+    Retired,
 }
 
-async fn wait_for_permit(
-    runtime: &Arc<RuntimeGeneration>,
+/// A pending socket belongs to the generation selected at accept. Session
+/// registration still checks admission if cutover races a successful acquire.
+pub(super) async fn wait_for_permit(
+    runtime: &RuntimeGeneration,
     cancellation: &CancellationToken,
+    timeout_ms: u64,
 ) -> PermitWait {
-    let timeout_ms = runtime.config().server.accept_permit_timeout_ms;
-    let acquire = runtime.max_connections.clone().acquire_owned();
-    if timeout_ms == 0 {
-        return tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => PermitWait::Cancelled,
-            permit = acquire => match permit {
-                Ok(permit) => PermitWait::Acquired(permit),
-                Err(_) => PermitWait::Closed,
-            },
-        };
-    }
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => PermitWait::Cancelled,
-        result = tokio::time::timeout(Duration::from_millis(timeout_ms), acquire) => {
-            match result {
-                Ok(Ok(permit)) => PermitWait::Acquired(permit),
-                Ok(Err(_)) => PermitWait::Closed,
-                Err(_) => PermitWait::TimedOut,
-            }
-        }
+        // Only a blocked accept needs to register a waiter on the generation.
+        permit = runtime.max_connections.clone().acquire_owned() => match permit {
+            Ok(_) if runtime.is_session_admission_closed() => PermitWait::Retired,
+            Ok(permit) => PermitWait::Acquired(permit),
+            Err(_) => PermitWait::Closed,
+        },
+        _ = runtime.wait_for_session_admission_close() => PermitWait::Retired,
+        _ = async { tokio::time::sleep(Duration::from_millis(timeout_ms)).await },
+            if timeout_ms != 0 => PermitWait::TimedOut,
     }
 }
 
@@ -298,7 +292,8 @@ async fn run_accept_loop(
                     drop(stream);
                     continue;
                 }
-                match wait_for_permit(&runtime, &cancellation).await {
+                let timeout_ms = runtime.config().server.accept_permit_timeout_ms;
+                match wait_for_permit(&runtime, &cancellation, timeout_ms).await {
                     PermitWait::Acquired(permit) => {
                         spawn_client_session(stream, peer_addr, runtime, permit, &spec);
                     }
@@ -306,7 +301,7 @@ async fn run_accept_loop(
                         runtime.stats.increment_accept_permit_timeout_total();
                         debug!(
                             peer = %peer_addr,
-                            timeout_ms = runtime.config().server.accept_permit_timeout_ms,
+                            timeout_ms,
                             "Dropping accepted connection: permit wait timeout"
                         );
                     }
@@ -315,6 +310,7 @@ async fn run_accept_loop(
                         return;
                     }
                     PermitWait::Cancelled => return,
+                    PermitWait::Retired => continue,
                 }
             }
             Err(error_value) => {
@@ -462,5 +458,78 @@ impl ListenerSlot {
             self.cancellation.clone(),
             web_acceptor_guard,
         )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProxyConfig;
+    use crate::maestro::generation::test_runtime_generation;
+    use std::task::Poll;
+    use tokio::sync::Semaphore;
+    use tokio_test::task::spawn;
+
+    fn saturated_generation() -> Arc<RuntimeGeneration> {
+        let mut runtime = test_runtime_generation(1, ProxyConfig::default());
+        Arc::get_mut(&mut runtime).unwrap().max_connections = Arc::new(Semaphore::new(0));
+        runtime
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handover_wakes_all_permit_waiters_and_fences_late_waits() {
+        let runtime = saturated_generation();
+        let stop = CancellationToken::new();
+        let mut first = spawn(wait_for_permit(&runtime, &stop, 0));
+        let mut second = spawn(wait_for_permit(&runtime, &stop, 250));
+        assert!(first.poll().is_pending());
+        assert!(second.poll().is_pending());
+        runtime.stop_accepting_sessions();
+        assert!(first.is_woken() && second.is_woken());
+        assert!(matches!(first.poll(), Poll::Ready(PermitWait::Retired)));
+        assert!(matches!(second.poll(), Poll::Ready(PermitWait::Retired)));
+
+        let mut late = spawn(wait_for_permit(&runtime, &stop, 0));
+        assert!(matches!(late.poll(), Poll::Ready(PermitWait::Retired)));
+    }
+
+    #[tokio::test]
+    async fn handover_returns_a_permit_assigned_before_the_next_poll() {
+        let runtime = saturated_generation();
+        let stop = CancellationToken::new();
+        let mut waiting = spawn(wait_for_permit(&runtime, &stop, 0));
+        assert!(waiting.poll().is_pending());
+        runtime.max_connections.add_permits(1);
+        assert!(waiting.is_woken());
+        runtime.stop_accepting_sessions();
+        assert!(matches!(waiting.poll(), Poll::Ready(PermitWait::Retired)));
+        assert_eq!(runtime.max_connections.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permit_wait_preserves_timeout_listener_stop_and_limiter_close() {
+        let runtime = saturated_generation();
+        let stop = CancellationToken::new();
+        let mut finite = spawn(wait_for_permit(&runtime, &stop, 250));
+        let mut unbounded = spawn(wait_for_permit(&runtime, &stop, 0));
+        assert!(finite.poll().is_pending());
+        assert!(unbounded.poll().is_pending());
+        tokio::time::advance(Duration::from_millis(249)).await;
+        assert!(finite.poll().is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(finite.poll(), Poll::Ready(PermitWait::TimedOut)));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(unbounded.poll().is_pending());
+        stop.cancel();
+        assert!(matches!(
+            unbounded.poll(),
+            Poll::Ready(PermitWait::Cancelled)
+        ));
+
+        let live = CancellationToken::new();
+        let mut waiting = spawn(wait_for_permit(&runtime, &live, 250));
+        assert!(waiting.poll().is_pending());
+        runtime.max_connections.close();
+        assert!(matches!(waiting.poll(), Poll::Ready(PermitWait::Closed)));
     }
 }

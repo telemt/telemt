@@ -308,7 +308,7 @@ pub struct ServerConfig {
     pub max_connections: u32,
 
     /// Maximum wait in milliseconds while acquiring a connection slot permit.
-    /// `0` keeps legacy unbounded wait behavior.
+    /// `0` disables the timer. Generation retirement still closes pending sockets.
     #[serde(default = "default_accept_permit_timeout_ms")]
     pub accept_permit_timeout_ms: u64,
 
