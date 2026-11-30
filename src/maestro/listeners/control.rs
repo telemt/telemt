@@ -371,6 +371,8 @@ mod tests {
     use crate::transport::ListenOptions;
     use tokio::net::{TcpListener, TcpStream};
 
+    #[cfg(target_os = "linux")]
+    mod fallback_ceiling;
     mod permit_wait;
 
     fn listener_config(addr: SocketAddr) -> ListenerConfig {

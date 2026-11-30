@@ -210,7 +210,7 @@ impl ClientHandler {
 
 #[cfg(test)]
 #[path = "tests/client_security_tests.rs"]
-mod security_tests;
+pub(crate) mod security_tests;
 
 #[cfg(test)]
 #[path = "tests/client_adversarial_tests.rs"]
