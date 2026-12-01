@@ -373,6 +373,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     mod fallback_ceiling;
+    #[cfg(target_os = "linux")]
+    mod first_byte;
     mod permit_wait;
 
     fn listener_config(addr: SocketAddr) -> ListenerConfig {
