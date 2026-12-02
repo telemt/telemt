@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +20,8 @@ use super::generation::RuntimeTaskScope;
 const TLS_FRONT_RETRY_INITIAL: Duration = Duration::from_secs(30);
 /// Retry delay cap; far below the regular refresh period.
 const TLS_FRONT_RETRY_MAX: Duration = Duration::from_secs(600);
+/// One generation admits at most this many domain fetches, including cache writes.
+const TLS_FETCH_MAX_IN_FLIGHT: usize = 8;
 
 /// Readiness requirement for TLS-front cache initialization.
 #[derive(Clone, Copy)]
@@ -43,62 +44,100 @@ struct TlsFetchContext {
     proxy_protocol: u8,
 }
 
-impl TlsFetchContext {
-    async fn fetch_domains(&self, domains: &[String], failure_message: &'static str) {
-        let mut join = tokio::task::JoinSet::new();
-        for domain in domains {
-            let domain = domain.clone();
-            let cache = self.cache.clone();
-            let host = tls_fetch_host_for_domain(&self.mask_host, &self.primary_domain, &domain);
-            let unix_sock = self.mask_unix_sock.clone();
-            let scope = self.tls_fetch_scope.clone();
-            let upstream = self.upstream_manager.clone();
-            let strategy = self.strategy.clone();
-            let port = self.port;
-            let proxy_protocol = self.proxy_protocol;
-            join.spawn(async move {
-                match crate::tls_front::fetcher::fetch_real_tls_with_strategy(
-                    &host,
-                    port,
-                    &domain,
-                    &strategy,
-                    Some(upstream),
-                    scope.as_deref(),
-                    proxy_protocol,
-                    unix_sock.as_deref(),
-                )
-                .await
-                {
-                    Ok(result) => cache.update_from_fetch(&domain, result).await,
-                    Err(error) => warn!(domain = %domain, error = %error, failure_message),
-                }
-            });
+enum FetchBatch {
+    All,
+    Only(Vec<String>),
+}
+
+impl FetchBatch {
+    fn domains<'a>(&'a self, all: &'a [String]) -> &'a [String] {
+        match self {
+            Self::All => all,
+            Self::Only(due) => due,
         }
-        while let Some(result) = join.join_next().await {
-            if let Err(error) = result {
-                warn!(error = %error, "TLS emulation fetch task join failed");
+    }
+
+    // Only the first window had the full budget. Move it behind the other
+    // domains without changing the order of the group that was not due.
+    fn defer_first_window(self, all: &mut Vec<String>) {
+        let count = self.domains(all).len();
+        if count <= TLS_FETCH_MAX_IN_FLIGHT {
+            return;
+        }
+        if count == all.len() {
+            all.rotate_left(TLS_FETCH_MAX_IN_FLIGHT);
+        } else if let Self::Only(mut due) = self {
+            due.truncate(TLS_FETCH_MAX_IN_FLIGHT);
+            all.retain(|d| !due.contains(d));
+            all.extend(due);
+        }
+    }
+}
+
+impl TlsFetchContext {
+    fn spawn_fetch(
+        &self,
+        join: &mut tokio::task::JoinSet<()>,
+        domain: &str,
+        failure_message: &'static str,
+    ) {
+        let domain = domain.to_owned();
+        let cache = self.cache.clone();
+        let host = tls_fetch_host_for_domain(&self.mask_host, &self.primary_domain, &domain);
+        let unix_sock = self.mask_unix_sock.clone();
+        let scope = self.tls_fetch_scope.clone();
+        let upstream = self.upstream_manager.clone();
+        let strategy = self.strategy.clone();
+        let port = self.port;
+        let proxy_protocol = self.proxy_protocol;
+        join.spawn(async move {
+            match crate::tls_front::fetcher::fetch_real_tls_with_strategy(
+                &host,
+                port,
+                &domain,
+                &strategy,
+                Some(upstream),
+                scope.as_deref(),
+                proxy_protocol,
+                unix_sock.as_deref(),
+            )
+            .await
+            {
+                Ok(result) => cache.update_from_fetch(&domain, result).await,
+                Err(error) => warn!(domain = %domain, error = %error, failure_message),
+            }
+        });
+    }
+
+    async fn fetch_with_budget(&mut self, batch: FetchBatch, phase: &'static str) {
+        let mut join = tokio::task::JoinSet::new();
+        let budget = tokio::time::sleep(self.strategy.total_budget);
+        tokio::pin!(budget);
+        let mut remaining = batch.domains(&self.domains).iter();
+        loop {
+            let free = TLS_FETCH_MAX_IN_FLIGHT - join.len();
+            for domain in remaining.by_ref().take(free) {
+                self.spawn_fetch(&mut join, domain, phase);
+            }
+            tokio::select! {
+                biased;
+                _ = &mut budget => break,
+                result = join.join_next() => match result {
+                    None => return,
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => warn!(error = %error, "TLS emulation fetch task join failed"),
+                }
             }
         }
-    }
+        // Drain cancelled tasks before a different deadline can start another batch.
+        join.shutdown().await;
+        warn!(
+            phase,
+            timeout_ms = self.strategy.total_budget.as_millis(),
+            "TLS emulation fetch budget exhausted"
+        );
 
-    async fn fetch_all_with_budget(&self, phase: &'static str) {
-        self.fetch_with_budget(&self.domains, phase).await;
-    }
-
-    async fn fetch_with_budget(&self, domains: &[String], phase: &'static str) {
-        if tokio::time::timeout(
-            self.strategy.total_budget,
-            self.fetch_domains(domains, phase),
-        )
-        .await
-        .is_err()
-        {
-            warn!(
-                phase,
-                timeout_ms = self.strategy.total_budget.as_millis(),
-                "TLS emulation fetch budget exhausted"
-            );
-        }
+        batch.defer_first_window(&mut self.domains);
     }
 }
 
@@ -157,23 +196,23 @@ impl RefreshSchedule {
         regular_at.min(retry_at)
     }
 
-    async fn next_batch<'a>(
+    async fn next_batch(
         &mut self,
         cache: &TlsFrontCache,
-        domains: &'a [String],
-    ) -> (Cow<'a, [String]>, &'static str) {
+        domains: &[String],
+    ) -> (FetchBatch, &'static str) {
         loop {
             let pending = cache.default_profile_domains(domains).await;
             sleep_until(self.next_deadline(Instant::now(), !pending.is_empty())).await;
             let now = Instant::now();
             let retry_due = self.retry_at.take_if(|at| *at <= now).is_some();
             if self.regular_at.take_if(|at| *at <= now).is_none() {
-                return (Cow::Owned(pending), "TLS emulation retry failed");
+                return (FetchBatch::Only(pending), "TLS emulation retry failed");
             }
 
             // A delayed wake can cover both deadlines. Use a single fetch budget.
             if retry_due || pending.is_empty() {
-                return (Cow::Borrowed(domains), "TLS emulation refresh failed");
+                return (FetchBatch::All, "TLS emulation refresh failed");
             }
             if pending.len() == domains.len() {
                 continue;
@@ -185,16 +224,16 @@ impl RefreshSchedule {
                 .filter(|d| !pending.contains(d))
                 .cloned()
                 .collect();
-            return (Cow::Owned(ready), "TLS emulation refresh failed");
+            return (FetchBatch::Only(ready), "TLS emulation refresh failed");
         }
     }
 }
 
-async fn run_refresh_loop(context: TlsFetchContext) {
+async fn run_refresh_loop(mut context: TlsFetchContext) {
     let mut schedule = RefreshSchedule::new();
     loop {
-        let (domains, phase) = schedule.next_batch(&context.cache, &context.domains).await;
-        context.fetch_with_budget(&domains, phase).await;
+        let (batch, phase) = schedule.next_batch(&context.cache, &context.domains).await;
+        context.fetch_with_budget(batch, phase).await;
     }
 }
 
@@ -251,7 +290,7 @@ pub(crate) async fn bootstrap_tls_front(
     cache.load_from_disk().await;
 
     let tls_fetch = config.censorship.tls_fetch.clone();
-    let fetch_context = TlsFetchContext {
+    let mut fetch_context = TlsFetchContext {
         cache: cache.clone(),
         domains: tls_domains.to_vec(),
         mask_host: config
@@ -280,8 +319,17 @@ pub(crate) async fn bootstrap_tls_front(
     let best_effort_initial_fetch = match policy {
         TlsBootstrapPolicy::BestEffort => true,
         TlsBootstrapPolicy::RequireReady => {
+            // A rejected generation has no retry loop. Cached origins must not
+            // occupy every slot while a missing profile waits for admission.
+            if tls_domains.len() > TLS_FETCH_MAX_IN_FLIGHT {
+                let pending = cache.default_profile_domains(tls_domains).await;
+                if !pending.is_empty() && pending.len() < tls_domains.len() {
+                    let pending: HashSet<_> = pending.into_iter().collect();
+                    fetch_context.domains.sort_by_key(|d| !pending.contains(d));
+                }
+            }
             fetch_context
-                .fetch_all_with_budget("TLS emulation initial fetch failed")
+                .fetch_with_budget(FetchBatch::All, "TLS emulation initial fetch failed")
                 .await;
             let default_domains = cache.default_profile_domains(tls_domains).await;
             if let Some(error) = readiness_error(&default_domains) {
@@ -294,14 +342,14 @@ pub(crate) async fn bootstrap_tls_front(
         }
     };
 
-    let refresh_context = fetch_context;
+    let mut refresh_context = fetch_context;
     let fake_cert_len = config.censorship.fake_cert_len;
     // The best-effort initial fetch runs on the refresh task so that a retry
     // never overlaps it.
     task_scope.spawn(async move {
         if best_effort_initial_fetch {
             refresh_context
-                .fetch_all_with_budget("TLS emulation initial fetch failed")
+                .fetch_with_budget(FetchBatch::All, "TLS emulation initial fetch failed")
                 .await;
             for domain in refresh_context
                 .cache
@@ -336,6 +384,9 @@ mod tests {
     use super::*;
     use crate::startup::StartupComponentStatus;
     use crate::stats::Stats;
+
+    #[cfg(unix)]
+    mod fan_out;
 
     fn test_config(cache_dir: &std::path::Path) -> ProxyConfig {
         let mut config = ProxyConfig::default();

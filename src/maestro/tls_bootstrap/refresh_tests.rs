@@ -25,6 +25,7 @@ async fn persistent_default_does_not_starve_regular_refresh() {
         let mut schedule = RefreshSchedule::new();
         loop {
             let (batch, _) = schedule.next_batch(&cache, &domains).await;
+            let batch = batch.domains(&domains);
             assert!(!batch.is_empty());
             for domain in batch.iter() {
                 if domain == &domains[0] {
@@ -74,12 +75,12 @@ async fn recovery_keeps_the_existing_regular_deadline() {
     schedule.regular_at = Some(regular_at);
     for _ in 0..4 {
         let (batch, _) = schedule.next_batch(&cache, &domains).await;
-        assert_eq!(batch.as_ref(), &domains[1..]);
+        assert_eq!(batch.domains(&domains), &domains[1..]);
     }
 
     mark_fetched(&cache, &domains[1]).await;
     let (batch, _) = schedule.next_batch(&cache, &domains).await;
-    assert_eq!(batch.as_ref(), &domains);
+    assert_eq!(batch.domains(&domains), &domains);
     assert!((regular_at..=regular_at + TICK).contains(&Instant::now()));
     assert_eq!(schedule.retry_backoff, TLS_FRONT_RETRY_INITIAL);
     assert!(schedule.retry_at.is_none());
@@ -97,10 +98,10 @@ async fn simultaneous_deadlines_share_one_batch_without_resetting_backoff() {
         retry_backoff: TLS_FRONT_RETRY_MAX,
     };
     let (batch, _) = schedule.next_batch(&cache, &domains).await;
-    assert_eq!(batch.as_ref(), &domains);
+    assert_eq!(batch.domains(&domains), &domains);
     let start = Instant::now();
     let (batch, _) = schedule.next_batch(&cache, &domains).await;
-    assert_eq!(batch.as_ref(), &domains[1..]);
+    assert_eq!(batch.domains(&domains), &domains[1..]);
     assert!((TLS_FRONT_RETRY_MAX / 2..=TLS_FRONT_RETRY_MAX + TICK).contains(&start.elapsed()));
 }
 
@@ -120,11 +121,11 @@ async fn regular_deadline_does_not_pull_retries_forward() {
         };
         if mixed {
             let (batch, _) = schedule.next_batch(&cache, &domains).await;
-            assert_eq!(batch.as_ref(), &domains[..1]);
+            assert_eq!(batch.domains(&domains), &domains[..1]);
             assert_eq!(start.elapsed(), Duration::from_secs(10));
         }
         let (batch, _) = schedule.next_batch(&cache, &domains).await;
-        assert_eq!(batch.as_ref(), &domains[usize::from(mixed)..]);
+        assert_eq!(batch.domains(&domains), &domains[usize::from(mixed)..]);
         assert_eq!(start.elapsed(), Duration::from_secs(20));
         assert_eq!(schedule.retry_backoff, Duration::from_secs(60));
     }
@@ -141,7 +142,7 @@ async fn stopping_the_generation_cancels_both_deadlines() {
         let mut schedule = RefreshSchedule::new();
         loop {
             let (batch, _) = schedule.next_batch(&cache, &domains).await;
-            tx.send(batch.into_owned()).await.unwrap();
+            tx.send(batch.domains(&domains).to_vec()).await.unwrap();
         }
     });
     let first = timeout(TLS_FRONT_RETRY_INITIAL + TICK, rx.recv())
