@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{ApiGrayAction, ProxyConfig};
 use crate::ip_tracker::UserIpTracker;
-use crate::maestro::control_plane::ProcessControlPlane;
+use crate::maestro::control_plane::{ProcessControlPlane, accept_with_backoff};
 use crate::maestro::generation::{RuntimeGeneration, RuntimeWatchState};
 use crate::maestro::reload::{ReloadAccepted, ReloadControl, ReloadRequest, ReloadSubmitError};
 use crate::proxy::route_mode::RouteRuntimeController;
@@ -407,13 +407,11 @@ pub(crate) async fn serve(
     let connection_permits = Arc::new(Semaphore::new(API_MAX_CONTROL_CONNECTIONS));
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(error) => {
-                warn!(error = %error, "API accept error");
-                continue;
-            }
-        };
+        let (stream, peer) = accept_with_backoff(
+            || listener.accept(),
+            |error| warn!(error = %error, "API accept error"),
+        )
+        .await;
 
         let connection_permit = match connection_permits.clone().try_acquire_owned() {
             Ok(permit) => permit,

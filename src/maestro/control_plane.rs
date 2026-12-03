@@ -9,6 +9,34 @@ use tokio_util::task::TaskTracker;
 
 const CONTROL_TASK_ADMISSION_CLOSED: usize = 1 << (usize::BITS - 1);
 const CONTROL_TASK_REGISTRATION_COUNT: usize = CONTROL_TASK_ADMISSION_CLOSED - 1;
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const ACCEPT_WARNING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Accepts the next connection on a process-owned API or metrics listener.
+/// A successful accept ends the error streak. Keeping the retry timer inside
+/// the listener task lets [`ProcessControlPlane::spawn`] cancel it at shutdown.
+pub(crate) async fn accept_with_backoff<T, Fut>(
+    mut accept: impl FnMut() -> Fut,
+    mut warn: impl FnMut(std::io::Error),
+) -> T
+where
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let mut next_warning = None;
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                let now = tokio::time::Instant::now();
+                if next_warning.is_none_or(|due| now >= due) {
+                    warn(error);
+                    next_warning = Some(now + ACCEPT_WARNING_INTERVAL);
+                }
+            }
+        }
+        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+    }
+}
 
 struct ControlTaskAdmission {
     state: AtomicUsize,
@@ -174,10 +202,83 @@ impl ProcessControlPlane {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+    use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_errors_bound_attempts_and_warnings_without_delaying_recovery() {
+        const FAILURES: usize = 1_000;
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        let mut warnings = Vec::new();
+        let mut accept = || {
+            attempts.push(start.elapsed());
+            ready(if attempts.len() <= FAILURES {
+                Err(io::ErrorKind::OutOfMemory.into())
+            } else {
+                Ok(attempts.len())
+            })
+        };
+        let mut warn = |error: io::Error| {
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            warnings.push(start.elapsed());
+        };
+        let first = accept_with_backoff(&mut accept, &mut warn).await;
+        let recovered = start.elapsed();
+        let second = accept_with_backoff(accept, warn).await;
+
+        assert_eq!((first, second), (FAILURES + 1, FAILURES + 2));
+        assert_eq!(attempts[0], Duration::ZERO);
+        assert_eq!(warnings[0], Duration::ZERO);
+        assert_eq!(attempts[FAILURES], recovered);
+        assert_eq!(start.elapsed(), recovered);
+        assert_eq!(warnings.len(), 20, "{FAILURES} errors in {recovered:?}");
+        for pair in attempts[..=FAILURES].windows(2) {
+            // Tokio rounds timer deadlines to the next millisecond.
+            assert!(
+                (Duration::from_millis(100)..=Duration::from_millis(101))
+                    .contains(&(pair[1] - pair[0]))
+            );
+        }
+        for pair in warnings.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backoff_is_local_and_cancelled_by_control_plane_shutdown() {
+        let scope = ProcessControlPlane::new();
+        let (tx, mut attempts) = tokio::sync::mpsc::channel(2);
+        let listener = async move {
+            let mut count = 0;
+            accept_with_backoff(
+                || {
+                    count += 1;
+                    tx.try_send(count).unwrap();
+                    ready(if count == 1 {
+                        Err(io::ErrorKind::ConnectionAborted.into())
+                    } else {
+                        Ok(())
+                    })
+                },
+                |_| {},
+            )
+            .await;
+        };
+        assert!(scope.spawn(listener).is_ok());
+        assert_eq!(attempts.recv().await, Some(1));
+        let waiting = Instant::now();
+        let peer = accept_with_backoff(|| ready(Ok(42)), |_| unreachable!()).await;
+        assert_eq!(peer, 42);
+        assert!(scope.shutdown(Duration::from_millis(10)).await);
+        assert_eq!(waiting.elapsed(), Duration::ZERO);
+        assert!(attempts.is_closed() && attempts.is_empty());
+    }
 
     #[tokio::test]
     async fn shutdown_cancels_owned_tasks_and_rejects_late_registration() {

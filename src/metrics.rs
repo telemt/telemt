@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ProxyConfig;
 use crate::ip_tracker::UserIpTracker;
-use crate::maestro::control_plane::ProcessControlPlane;
+use crate::maestro::control_plane::{ProcessControlPlane, accept_with_backoff};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::proxy::shared_state::ProxySharedState;
 use crate::stats::Stats;
@@ -158,13 +158,11 @@ async fn serve_listener(
     let connection_permits = Arc::new(Semaphore::new(METRICS_MAX_CONTROL_CONNECTIONS));
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Metrics accept error");
-                continue;
-            }
-        };
+        let (stream, peer) = accept_with_backoff(
+            || listener.accept(),
+            |error| warn!(error = %error, "Metrics accept error"),
+        )
+        .await;
 
         let runtime = active_runtime.load_full();
         let config = runtime.config();
