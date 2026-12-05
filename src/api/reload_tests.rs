@@ -108,6 +108,10 @@ fn reload_routes_expose_only_documented_methods_and_ids() {
         Some(ALLOW_POST)
     );
     assert_eq!(
+        allowed_methods_for_path("/v1/system/restart"),
+        Some(ALLOW_POST)
+    );
+    assert_eq!(
         allowed_methods_for_path("/v1/system/reload/42"),
         Some(ALLOW_GET)
     );
@@ -117,4 +121,51 @@ fn reload_routes_expose_only_documented_methods_and_ids() {
         reload_status_route_id("/v1/system/reload/not-a-number"),
         None
     );
+}
+
+#[tokio::test]
+async fn restart_route_requires_writable_api_and_requests_graceful_shutdown() {
+    let fixture = crate::api::discovery::http_tests::Fixture::new(false);
+
+    let (status, allow, body) = fixture.request("GET", "/v1/system/restart", true).await;
+    assert_eq!(status, 405);
+    assert_eq!(allow, "POST");
+    assert_eq!(body["error"]["code"], "method_not_allowed");
+
+    let (status, _, body) = fixture.request("POST", "/v1/system/restart", false).await;
+    assert_eq!(status, 401);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    let (status, _, body) = fixture.request("POST", "/v1/system/restart", true).await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "read_only");
+
+    let mut config = fixture
+        .shared
+        .active_runtime
+        .load()
+        .config()
+        .as_ref()
+        .clone();
+    config.server.api.read_only = false;
+    let source =
+        "[server.api]\nenabled=true\nread_only=false\nauth_header='Bearer discovery-test'\n";
+    std::fs::write(&fixture.shared.config_path, source).unwrap();
+    fixture
+        .shared
+        .active_runtime
+        .store(crate::maestro::generation::test_runtime_generation(
+            1, config,
+        ));
+
+    let (status, _, body) = fixture.request("POST", "/v1/system/restart", true).await;
+    assert_eq!(status, 202);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["restarting"], true);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        fixture.shared.control_plane.shutdown_requested(),
+    )
+    .await
+    .expect("restart route must request a coordinated shutdown");
 }

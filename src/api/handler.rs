@@ -201,6 +201,9 @@ async fn dispatch(
         ("POST", "/v1/system/reload") => {
             fixed_routes::reload_route(req, shared, cfg, request_id, body_limit).await
         }
+        ("POST", "/v1/system/restart") => {
+            fixed_routes::restart_route(shared, cfg, request_id).await
+        }
         ("PATCH", "/v1/config") => {
             fixed_routes::patch_config_route(req, shared, cfg, query, request_id, body_limit).await
         }
