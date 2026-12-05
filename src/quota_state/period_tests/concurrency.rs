@@ -71,6 +71,65 @@ async fn quota_period_durable_reset_fences_recreation_until_commit() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_quota_work_cannot_replace_a_fresh_checkpoint_on_restart() {
+    let (_dir, store, owner) = fixture();
+    request(&store, &config(Some(UserQuotaPeriod::Daily)), START);
+    owner.process_schedules(START, false).await.unwrap();
+    let old = store.handle_exact("alice", 1).unwrap();
+    old.charge(500);
+    let reservation = old.try_reserve(50, 1024).unwrap();
+    let monthly = config(Some(UserQuotaPeriod::Monthly));
+    let now = START + 10;
+    {
+        let _guard = owner.lock().await;
+        store.retire_through("alice", 2);
+        assert_eq!(store.schedule_deadline(), None);
+        store.activate_fresh("alice", 3);
+        request(&store, &monthly, now);
+    }
+    let fresh = store.handle_exact("alice", 3).unwrap();
+    fresh.charge(400);
+
+    let (hook, started) = test_io::Hook::install(owner.path(), true);
+    let writer = owner.clone();
+    let save = tokio::spawn(async move { writer.process_schedules(now, false).await });
+    started.await.unwrap();
+    assert!(owner.mutation.try_lock().is_err());
+    old.charge(100);
+    drop(reservation);
+    old.reset(now);
+    fresh.charge(77);
+    store.retire_through("alice", 2);
+    hook.release();
+    save.await.unwrap().unwrap();
+    drop(hook);
+    let first = read_state_file(owner.path()).await.unwrap().unwrap();
+    assert_eq!(first.users["alice"].used_bytes, 400);
+    assert_eq!(store.used("alice"), 477);
+    store.retire_through("alice", 2);
+    assert_eq!(store.schedule_deadline(), Some(START + 31 * DAY));
+    owner.process_schedules(now, true).await.unwrap();
+
+    let restarted = Arc::new(QuotaStore::default());
+    let reader = QuotaStateOwner::new(owner.path().to_owned(), restarted.clone());
+    reader.load_for_config(&monthly).await.unwrap();
+    restarted.activate_fresh("alice", 1);
+    request(&restarted, &monthly, now + DAY);
+    reader.process_schedules(now + DAY, false).await.unwrap();
+    let restored = restarted.handle_exact("alice", 1).unwrap();
+    assert_eq!(restored.used(), 477);
+    assert_eq!(restored.snapshot().last_reset_epoch_secs, 0);
+    assert_eq!(
+        restored.schedule_checkpoint(),
+        QuotaScheduleCheckpoint {
+            quota_period: Some(UserQuotaPeriod::Monthly),
+            period_cursor_epoch_secs: now,
+        }
+    );
+    assert_eq!(restarted.schedule_deadline(), Some(START + 31 * DAY));
+}
+
 #[tokio::test]
 async fn quota_period_restart_after_ambiguous_commit_never_replays_completed_boundary() {
     let (dir, store, owner) = fixture();
