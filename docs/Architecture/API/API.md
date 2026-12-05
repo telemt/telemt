@@ -162,6 +162,7 @@ operations or pending publication; they are not silently promoted to success.
 | `POST` | `/v1/config/validate` | same sparse patch, preconditions and reload query | `200` | `ConfigValidationData` |
 | `POST` | `/v1/system/reload` | `ReloadRequest` or empty body | `202` | `ReloadAccepted` |
 | `GET` | `/v1/system/reload/{id}` | none | `200` | `ReloadStatus` |
+| `POST` | `/v1/system/restart` | none | `202` | `RestartAccepted` |
 | `GET` | `/v1/users` | none | `200` | `UserInfo[]` |
 | `POST` | `/v1/users` | `CreateUserRequest` | `201` or `202` | `CreateUserResponse` |
 | `GET` | `/v1/users/{username}` | none | `200` | `UserInfo` |
@@ -219,6 +220,7 @@ operations or pending publication; they are not silently promoted to success.
 | `POST /v1/config/validate` | Prepares and classifies a candidate without persistence or runtime publication; allowed in read-only mode. |
 | `POST /v1/system/reload` | Loads and validates the current on-disk config, then asks Maestro to prepare and activate a new runtime generation. |
 | `GET /v1/system/reload/{id}` | Returns one retained reload status; the coordinator retains the most recent 32 operations. |
+| `POST /v1/system/restart` | Requests a coordinated graceful process shutdown. The request returns `202` before shutdown starts; the supervisor (Docker restart policy or systemd `Restart=always`) must start the process again. Rejected in `read_only` mode. |
 | `GET /v1/users` | Returns disk-first user views sorted by username. |
 | `POST /v1/users` | Creates a user and returns the effective user view plus secret. |
 | `GET /v1/users/{username}` | Returns one disk-first user view or `404` when absent. |
@@ -823,6 +825,14 @@ Returned by `PATCH /v1/config` on success (`200`, or `202` when a reload was acc
 | `changed_paths` | `string[]` | Canonical changed field paths between old desired and candidate config; array indices and redacted map placeholders, without values. |
 | `normalization_effects` | `object[]` | `{path, code}` entries for `normalized`, `null_ignored` and `alias_canonicalized` fields, without values. |
 | `reload` | `ReloadAccepted?` | Present only when the patch included a valid reload query and Maestro accepted the operation. |
+
+### `RestartAccepted`
+
+Returned by `POST /v1/system/restart` on success (`202`). The graceful shutdown starts after the response is produced, so a client should treat the process as unavailable until the supervisor restarts it.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `restarting` | `bool` | Always `true`. |
 
 ### `HealthData`
 | Field | Type | Description |

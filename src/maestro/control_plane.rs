@@ -77,6 +77,7 @@ impl Drop for ControlTaskRegistration<'_> {
 struct ProcessControlPlaneInner {
     admission: ControlTaskAdmission,
     cancellation: CancellationToken,
+    shutdown_request: CancellationToken,
     tasks: TaskTracker,
     shutdown_completed: AtomicBool,
 }
@@ -94,6 +95,7 @@ impl ProcessControlPlane {
             inner: Arc::new(ProcessControlPlaneInner {
                 admission: ControlTaskAdmission::new(),
                 cancellation: CancellationToken::new(),
+                shutdown_request: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 shutdown_completed: AtomicBool::new(false),
             }),
@@ -146,6 +148,20 @@ impl ProcessControlPlane {
         self.inner.tasks.spawn(spawn(cancellation));
         drop(registration);
         Ok(())
+    }
+
+    /// Requests a coordinated process shutdown without cancelling owned work yet.
+    ///
+    /// The signal handler observes this request and runs the ordinary graceful
+    /// shutdown sequence, so callers keep control over their own tasks until the
+    /// process control plane is closed at the end of that sequence.
+    pub(crate) fn request_shutdown(&self) {
+        self.inner.shutdown_request.cancel();
+    }
+
+    /// Resolves once a coordinated in-process shutdown has been requested.
+    pub(crate) async fn shutdown_requested(&self) {
+        self.inner.shutdown_request.cancelled().await;
     }
 
     /// Closes task admission, cancels all owned work, and joins it within the deadline.
@@ -204,6 +220,25 @@ mod tests {
         assert!(scope.shutdown(Duration::from_secs(1)).await);
         assert!(dropped.load(Ordering::Acquire));
         assert!(scope.spawn(async {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_request_is_observable_without_cancelling_owned_tasks() {
+        let scope = ProcessControlPlane::new();
+        assert!(
+            scope
+                .spawn(async {
+                    std::future::pending::<()>().await;
+                })
+                .is_ok()
+        );
+        scope.request_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), scope.shutdown_requested())
+                .await
+                .is_ok()
+        );
+        assert!(scope.spawn(async {}).is_ok());
     }
 
     #[tokio::test]

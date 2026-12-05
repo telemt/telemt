@@ -87,6 +87,34 @@ pub(super) async fn reload_route(
     Ok(success_response(StatusCode::ACCEPTED, accepted, revision))
 }
 
+pub(super) async fn restart_route(
+    shared: &Arc<ApiShared>,
+    cfg: &ProxyConfig,
+    request_id: u64,
+) -> Result<Response<Full<Bytes>>, ApiFailure> {
+    if cfg.server.api.read_only {
+        return Ok(error_response(
+            request_id,
+            ApiFailure::new(
+                StatusCode::FORBIDDEN,
+                "read_only",
+                "API runs in read-only mode",
+            ),
+        ));
+    }
+    let revision = current_revision(&shared.config_path).await?;
+    shared.runtime_events.record(
+        "api.system.restart",
+        "coordinated process shutdown requested",
+    );
+    shared.control_plane.request_shutdown();
+    Ok(success_response(
+        StatusCode::ACCEPTED,
+        RestartAccepted { restarting: true },
+        revision,
+    ))
+}
+
 pub(super) async fn patch_config_route(
     req: Request<Incoming>,
     shared: &Arc<ApiShared>,

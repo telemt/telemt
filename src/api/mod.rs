@@ -73,8 +73,8 @@ use handler::handle;
 use http_utils::{error_response, read_json, read_optional_json, success_response};
 use model::{
     ApiFailure, ClassCount, CreateUserRequest, DeleteUserResponse, HealthData, HealthReadyData,
-    PatchUserRequest, ResetUserQuotaResponse, RotateSecretRequest, SummaryData, UserActiveIps,
-    is_valid_username,
+    PatchUserRequest, ResetUserQuotaResponse, RestartAccepted, RotateSecretRequest, SummaryData,
+    UserActiveIps, is_valid_username,
 };
 use runtime_edge::{
     EdgeConnectionsCacheEntry, build_runtime_connections_summary_data,
@@ -310,6 +310,7 @@ fn allowed_methods_for_path(path: &str) -> Option<&'static str> {
         | "/v1/stats/users"
         | "/web-status" => Some(ALLOW_GET),
         "/v1/system/reload" => Some(ALLOW_POST),
+        "/v1/system/restart" => Some(ALLOW_POST),
         "/v1/config/validate" => Some(ALLOW_POST),
         "/v1/users" => Some(ALLOW_GET_POST),
         "/v1/config" | "/v1/access/policy" => Some(ALLOW_GET_PATCH),

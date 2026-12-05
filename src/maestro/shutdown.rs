@@ -37,6 +37,8 @@ pub enum ShutdownSignal {
     Terminate,
     /// SIGQUIT (with stats dump)
     Quit,
+    /// Coordinated restart requested through the control API.
+    Api,
 }
 
 impl std::fmt::Display for ShutdownSignal {
@@ -45,6 +47,7 @@ impl std::fmt::Display for ShutdownSignal {
             ShutdownSignal::Interrupt => write!(f, "SIGINT"),
             ShutdownSignal::Terminate => write!(f, "SIGTERM"),
             ShutdownSignal::Quit => write!(f, "SIGQUIT"),
+            ShutdownSignal::Api => write!(f, "control API restart request"),
         }
     }
 }
@@ -58,7 +61,11 @@ pub(crate) async fn wait_for_shutdown(
     conntrack_firewall: Option<FirewallAuthority>,
     process_control_plane: ProcessControlPlane,
 ) {
-    let signal = wait_for_shutdown_signal().await;
+    let signal = tokio::select! {
+        biased;
+        _ = process_control_plane.shutdown_requested() => ShutdownSignal::Api,
+        signal = wait_for_shutdown_signal() => signal,
+    };
     perform_shutdown(
         signal,
         process_started_at,
