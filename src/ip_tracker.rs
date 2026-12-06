@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -16,6 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::config::UserMaxUniqueIpsMode;
 use crate::proxy::user_admission::UserIncarnation;
+use crate::stats::QuotaStore;
 
 const CLEANUP_DRAIN_BATCH_LIMIT: usize = 1024;
 const MAX_ACTIVE_IP_ENTRIES: u64 = 131_072;
@@ -69,6 +70,8 @@ impl Default for UserIpLimitPolicy {
 #[derive(Debug, Clone)]
 pub struct UserIpTracker {
     shards: Arc<Box<[RwLock<UserIpShard>]>>,
+    // Admission publishes and retires the exact quota owner across runtime generations.
+    quota_store: Option<Weak<QuotaStore>>,
     active_entry_count: Arc<AtomicU64>,
     recent_entry_count: Arc<AtomicU64>,
     active_cap_rejects: Arc<AtomicU64>,
@@ -121,6 +124,7 @@ impl UserIpTracker {
             .into_boxed_slice();
         Self {
             shards: Arc::new(shards),
+            quota_store: None,
             active_entry_count: Arc::new(AtomicU64::new(0)),
             recent_entry_count: Arc::new(AtomicU64::new(0)),
             active_cap_rejects: Arc::new(AtomicU64::new(0)),
@@ -135,6 +139,28 @@ impl UserIpTracker {
             #[cfg(test)]
             cleanup_queue_poison_probe: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Shares the process owner check without extending the quota store's lifetime.
+    pub(crate) fn with_quota_store(quotas: &Arc<QuotaStore>) -> Self {
+        Self {
+            quota_store: Some(Arc::downgrade(quotas)),
+            ..Self::new()
+        }
+    }
+
+    fn is_current_owner(&self, user: &str, incarnation: UserIncarnation) -> bool {
+        self.quota_store.as_ref().is_none_or(|source| {
+            source
+                .upgrade()
+                .is_some_and(|store| store.current_incarnation(user) == Some(incarnation))
+        })
+    }
+
+    // A standalone tracker has no other way to reject a delayed older admission.
+    // Zero is the legacy incarnation and has no older predecessor.
+    fn needs_idle_fence(&self, incarnation: UserIncarnation) -> bool {
+        self.quota_store.is_none() && incarnation != 0
     }
 
     pub(super) fn shard_idx(username: &str) -> usize {

@@ -301,6 +301,11 @@ impl QuotaStore {
         }
         out
     }
+
+    /// Validates delayed admission without pinning counters or creating a legacy owner.
+    pub(crate) fn current_incarnation(&self, user: &str) -> Option<UserIncarnation> {
+        Some(self.users.get(user)?.current.as_ref()?.incarnation)
+    }
 }
 
 impl Default for UserQuotaCounters {

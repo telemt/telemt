@@ -101,7 +101,7 @@ async fn run_bootstrapped(
         )
         .with_dns_overrides(&config.network.dns_overrides)?,
     );
-    let ip_tracker = Arc::new(UserIpTracker::new());
+    let ip_tracker = Arc::new(UserIpTracker::with_quota_store(&quota_store));
     let _ = ip_tracker
         .apply_policy_from_source(
             1,

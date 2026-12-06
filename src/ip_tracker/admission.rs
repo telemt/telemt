@@ -115,13 +115,17 @@ impl UserIpTracker {
 
         let shard_idx = Self::shard_idx(username);
         let mut shard = self.shards[shard_idx].write().await;
-        if let Some(current) = shard.incarnations.get(username).copied() {
-            if current > incarnation {
-                return Err(format!(
-                    "IP tracker rejected stale user incarnation for '{username}'"
-                ));
-            }
-            if current < incarnation {
+        let current = shard.incarnations.get(username).copied();
+        // The owner can change during either wait, even while old IPs remain.
+        if current.is_some_and(|id| id > incarnation)
+            || !self.is_current_owner(username, incarnation)
+        {
+            return Err(format!(
+                "IP tracker rejected stale user incarnation for '{username}'"
+            ));
+        }
+        if current != Some(incarnation) {
+            if current.is_some() {
                 let removed_active = shard
                     .active_ips
                     .remove(username)
@@ -134,9 +138,7 @@ impl UserIpTracker {
                     .unwrap_or(0);
                 Self::decrement_counter(&self.active_entry_count, removed_active);
                 Self::decrement_counter(&self.recent_entry_count, removed_recent);
-                shard.incarnations.insert(username.to_string(), incarnation);
             }
-        } else {
             shard.incarnations.insert(username.to_string(), incarnation);
         }
         let user_active = shard.active_ips.entry(username.to_string()).or_default();
