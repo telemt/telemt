@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 mod cleanup_invariants;
 mod incarnation_lifetime;
+pub(super) mod recent_scan;
 
 fn test_ipv4(oct1: u8, oct2: u8, oct3: u8, oct4: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(oct1, oct2, oct3, oct4))

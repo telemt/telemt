@@ -91,6 +91,8 @@ impl UserIpTracker {
             return 0;
         }
         let before = user_recent.len();
+        #[cfg(test)]
+        tests::recent_scan::record_scan(before);
         user_recent.retain(|_, seen_at| now.duration_since(*seen_at) <= window);
         before.saturating_sub(user_recent.len())
     }
@@ -112,9 +114,13 @@ impl UserIpTracker {
         let mode = policy.mode;
         let window = Self::limit_window(&policy);
         let now = Instant::now();
+        #[cfg(test)]
+        let now = tests::recent_scan::admission_time(now);
 
         let shard_idx = Self::shard_idx(username);
         let mut shard = self.shards[shard_idx].write().await;
+        #[cfg(test)]
+        let _hold = tests::recent_scan::start_hold();
         let current = shard.incarnations.get(username).copied();
         // The owner can change during either wait, even while old IPs remain.
         if current.is_some_and(|id| id > incarnation)
