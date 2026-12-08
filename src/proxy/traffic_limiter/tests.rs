@@ -3,6 +3,7 @@ use crate::config::CidrRateLimitKey;
 
 mod bucket_contention;
 mod cidr_cleanup;
+mod cidr_lookup;
 mod low_rate;
 
 // Scope simulated epochs to a single lease workload without changing the
