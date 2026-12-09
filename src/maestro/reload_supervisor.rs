@@ -395,6 +395,7 @@ impl ReloadSupervisor {
         self.detected_ips_tx.send_replace(detected_ips);
         self.runtime_log_filter
             .apply_reload(&new_runtime.config().general.log_level);
+        super::runtime_tasks::warn_on_c2me_capacity_floor(new_runtime.id, &config);
         self.runtime_watch_tx
             .send_replace(Some(new_runtime.watch_state()));
         if !conntrack_firewall_published {

@@ -100,7 +100,8 @@ pub struct GeneralConfig {
     /// Capacity of per-connection ME response route channel.
     #[serde(default = "default_me_route_channel_capacity")]
     pub me_route_channel_capacity: usize,
-    /// Capacity of per-client command queue from client reader to ME sender task.
+    /// Per-client command slots from the client reader to the ME sender.
+    /// Values from 1 through 127 are preserved in config and use 128 slots at runtime.
     #[serde(default = "default_me_c2me_channel_capacity")]
     pub me_c2me_channel_capacity: usize,
     /// Maximum wait in milliseconds for enqueueing C2ME commands when the queue is full.

@@ -50,7 +50,7 @@ pub(crate) use self::idle::{RelayIdleCandidateRegistry, note_global_relay_pressu
 pub(crate) use self::session::handle_via_middle_proxy_with_conntrack;
 
 use self::c2me::{
-    C2MeCommand, acquire_c2me_payload_permit, c2me_queued_permit_budget, enqueue_c2me_command_in,
+    C2MeCommand, acquire_c2me_payload_permit, c2me_queue, enqueue_c2me_command_in,
     should_yield_c2me_sender,
 };
 use self::d2c::{
@@ -141,7 +141,6 @@ const DESYNC_DEDUP_WINDOW: Duration = Duration::from_secs(60);
 const DESYNC_DEDUP_MAX_ENTRIES: usize = 65_536;
 const DESYNC_FULL_CACHE_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 const DESYNC_ERROR_CLASS: &str = "frame_too_large_crypto_desync";
-const C2ME_CHANNEL_CAPACITY_FALLBACK: usize = 128;
 const C2ME_SOFT_PRESSURE_MIN_FREE_SLOTS: usize = 64;
 const C2ME_SENDER_FAIRNESS_BUDGET: usize = 32;
 

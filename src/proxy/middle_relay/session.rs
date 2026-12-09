@@ -177,17 +177,11 @@ where
     let mut relay_idle_state = RelayClientIdleState::new(session_started_at);
     let last_downstream_activity_ms = Arc::new(AtomicU64::new(0));
 
-    let c2me_channel_capacity = config
-        .general
-        .me_c2me_channel_capacity
-        .max(C2ME_CHANNEL_CAPACITY_FALLBACK);
     let c2me_send_timeout = match config.general.me_c2me_send_timeout_ms {
         0 => None,
         timeout_ms => Some(Duration::from_millis(timeout_ms)),
     };
-    let c2me_byte_budget = c2me_queued_permit_budget(c2me_channel_capacity, frame_limit);
-    let c2me_byte_semaphore = Arc::new(Semaphore::new(c2me_byte_budget));
-    let (c2me_tx, c2me_rx) = mpsc::channel::<C2MeCommand>(c2me_channel_capacity);
+    let (c2me_tx, c2me_rx, c2me_byte_semaphore) = c2me_queue(&config.general);
     let me_pool_c2me = me_pool.clone();
     let c2me_sender = AbortOnDropHandle::new(tokio::spawn(run_c2me_sender(
         c2me_rx,

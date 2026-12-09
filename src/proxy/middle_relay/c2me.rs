@@ -97,6 +97,20 @@ pub(super) async fn enqueue_c2me_command_in(
     Ok(())
 }
 
+pub(super) fn c2me_queue(
+    general: &crate::config::GeneralConfig,
+) -> (
+    mpsc::Sender<C2MeCommand>,
+    mpsc::Receiver<C2MeCommand>,
+    Arc<Semaphore>,
+) {
+    let capacity = general.effective_me_c2me_channel_capacity();
+    let permits = c2me_queued_permit_budget(capacity, general.max_client_frame);
+    let bytes = Arc::new(Semaphore::new(permits));
+    let (tx, rx) = mpsc::channel(capacity);
+    (tx, rx, bytes)
+}
+
 #[cfg(test)]
 pub(crate) async fn enqueue_c2me_command(
     tx: &mpsc::Sender<C2MeCommand>,
@@ -119,6 +133,39 @@ pub(crate) async fn enqueue_c2me_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c2me_capacity_floor_preserves_config_and_sizes_both_budgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // A 4 KiB frame exposes the slot-derived budget. With the default
+        // 16 MiB frame the semaphore must also fit a single maximum frame.
+        for (configured, slots, small, default) in [
+            (1, 128, 512, 1024),
+            (127, 128, 512, 1024),
+            (128, 128, 512, 1024),
+            (129, 129, 516, 1024),
+            (1024, 1024, 4096, 4096),
+            (8192, 8192, 32768, 32768),
+        ] {
+            for (frame, permits) in [("max_client_frame = 4096", small), ("", default)] {
+                let source = format!(
+                    "[general]\nconfig_strict = true\nme_c2me_channel_capacity = {configured}\n{frame}\n"
+                );
+                std::fs::write(&path, source).unwrap();
+                let config = ProxyConfig::load(&path).unwrap();
+                assert_eq!(config.general.me_c2me_channel_capacity, configured);
+                let (tx, _rx, bytes) = c2me_queue(&config.general);
+                assert_eq!(tx.max_capacity(), slots);
+                assert_eq!(bytes.available_permits(), permits);
+                let _all = tx.try_reserve_many(slots).unwrap();
+                assert!(matches!(
+                    tx.try_reserve(),
+                    Err(mpsc::error::TrySendError::Full(()))
+                ));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn revoked_upload_returns_ready_slot_without_publishing_data() {

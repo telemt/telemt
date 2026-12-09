@@ -442,6 +442,7 @@ async fn run_bootstrapped(
         return Err(error.into());
     }
 
+    runtime_tasks::warn_on_c2me_capacity_floor(1, &runtime.config);
     // The watch channel owns the published config. Release its startup source
     // before waiting for shutdown, including when the API is disabled.
     drop(runtime.config);

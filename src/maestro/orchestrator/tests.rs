@@ -133,7 +133,7 @@ impl ReloadProbe {
     }
 }
 
-async fn check_retirement(api: bool) {
+async fn check_retirement(api: bool, extra_general: &str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let address = std::net::TcpListener::bind("127.0.0.1:0")
@@ -144,6 +144,7 @@ async fn check_retirement(api: bool) {
         r#"
 [general]
 use_middle_proxy = false
+{extra_general}
 middle_proxy_nat_probe = false
 beobachten = false
 [general.links]
@@ -195,10 +196,53 @@ port = 0
 
 #[tokio::test]
 async fn retired_generation_owners_without_api() {
-    check_retirement(false).await;
+    check_retirement(false, "").await;
 }
 
 #[tokio::test]
 async fn retired_generation_owners_with_api() {
-    check_retirement(true).await;
+    check_retirement(true, "").await;
+}
+
+#[tokio::test]
+async fn c2me_floor_warns_once_per_generation() {
+    // Isolate the global subscriber from parallel tests that replace tracing filters.
+    const CHILD: &str = "TELEMT_TEST_C2ME_WARNING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .init();
+        check_retirement(false, "me_c2me_channel_capacity = 127").await;
+        check_retirement(false, "me_c2me_channel_capacity = 128").await;
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "maestro::orchestrator::tests::c2me_floor_warns_once_per_generation",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let logs = String::from_utf8(output.stdout).unwrap();
+    let warnings: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("general.me_c2me_channel_capacity"))
+        .collect();
+    // One startup and four activations, with no warning at the floor.
+    assert_eq!(warnings.len(), 5, "{warnings:?}");
+    for (generation, line) in (1..=5).zip(warnings) {
+        assert!(line.contains(&format!("generation={generation}")), "{line}");
+        assert!(line.contains("configured=127"), "{line}");
+        assert!(line.contains("effective=128"), "{line}");
+    }
 }
