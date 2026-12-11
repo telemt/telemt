@@ -104,8 +104,9 @@ pub struct GeneralConfig {
     /// Values from 1 through 127 are preserved in config and use 128 slots at runtime.
     #[serde(default = "default_me_c2me_channel_capacity")]
     pub me_c2me_channel_capacity: usize,
-    /// Maximum wait in milliseconds for enqueueing C2ME commands when the queue is full.
-    /// `0` keeps legacy unbounded wait behavior.
+    /// One timeout in milliseconds per client-to-ME command after shaping and quota checks.
+    /// DATA shares it across byte permits and a queue slot. Close waits only for a slot.
+    /// `0` disables the admission timeout.
     #[serde(default = "default_me_c2me_send_timeout_ms")]
     pub me_c2me_send_timeout_ms: u64,
     /// Bounded wait in milliseconds for routing ME DATA to per-connection queue.

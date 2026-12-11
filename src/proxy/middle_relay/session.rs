@@ -181,6 +181,7 @@ where
         0 => None,
         timeout_ms => Some(Duration::from_millis(timeout_ms)),
     };
+    let next_c2me_deadline = || c2me_send_timeout.map(|wait| tokio::time::Instant::now() + wait);
     let (c2me_tx, c2me_rx, c2me_byte_semaphore) = c2me_queue(&config.general);
     let me_pool_c2me = me_pool.clone();
     let c2me_sender = AbortOnDropHandle::new(tokio::spawn(run_c2me_sender(
@@ -266,7 +267,7 @@ where
                     shared.as_ref(),
                     &c2me_tx,
                     C2MeCommand::Close,
-                    c2me_send_timeout,
+                    next_c2me_deadline(),
                     stats.as_ref(),
                     &session_cancel,
                 )
@@ -293,7 +294,7 @@ where
                     shared.as_ref(),
                     &c2me_tx,
                     C2MeCommand::Close,
-                    c2me_send_timeout,
+                    next_c2me_deadline(),
                     stats.as_ref(),
                     &session_cancel,
                 )
@@ -393,14 +394,16 @@ where
                             if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
                                 flags |= RPC_FLAG_NOT_ENCRYPTED;
                             }
+                            // Shaping and quota precede the single deadline for bytes and a slot.
+                            let deadline = next_c2me_deadline();
                             let payload_permit = acquire_c2me_payload_permit(
                                 &c2me_byte_semaphore,
                                 payload.len(),
-                                c2me_send_timeout,
+                                deadline,
                                 stats.as_ref(),
                             )
                             .await?;
-                            if enqueue_c2me_command_in(
+                            if let Err(error) = enqueue_c2me_command_in(
                                 shared.as_ref(),
                                 &c2me_tx,
                                 C2MeCommand::Data {
@@ -408,13 +411,17 @@ where
                                     flags,
                                     _permit: payload_permit,
                                 },
-                                c2me_send_timeout,
+                                deadline,
                                 stats.as_ref(),
                                 &session_cancel,
                             )
-                            .await.is_err()
+                            .await
                             {
-                                break Err(ProxyError::Proxy("ME sender channel closed".into()));
+                                let message = match error {
+                                    mpsc::error::SendTimeoutError::Timeout(_) => "ME sender queue timeout",
+                                    mpsc::error::SendTimeoutError::Closed(_) => "ME sender channel closed",
+                                };
+                                break Err(ProxyError::Proxy(message.into()));
                             }
                         }
                         Ok(None) => {
@@ -424,7 +431,7 @@ where
                                 shared.as_ref(),
                                 &c2me_tx,
                                 C2MeCommand::Close,
-                                c2me_send_timeout,
+                                next_c2me_deadline(),
                                 stats.as_ref(),
                                 &session_cancel,
                             )

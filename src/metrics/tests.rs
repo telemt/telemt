@@ -69,6 +69,7 @@ async fn test_render_metrics_format() {
     stats.increment_me_rpc_proxy_req_signal_response_total();
     stats.increment_me_rpc_proxy_req_signal_close_sent_total();
     stats.increment_me_idle_close_by_peer_total();
+    stats.increment_me_c2me_send_closed_total();
     stats.increment_relay_idle_soft_mark_total();
     stats.increment_relay_idle_hard_close_total();
     stats.increment_relay_pressure_evict_total();
@@ -148,6 +149,8 @@ async fn test_render_metrics_format() {
     assert!(output.contains("telemt_me_rpc_proxy_req_signal_response_total 1"));
     assert!(output.contains("telemt_me_rpc_proxy_req_signal_close_sent_total 1"));
     assert!(output.contains("telemt_me_idle_close_by_peer_total 1"));
+    assert!(output.contains("telemt_me_c2me_enqueue_events_total{event=\"closed\"} 1"));
+    assert!(output.contains("telemt_me_c2me_enqueue_events_total{event=\"timeout\"} 0"));
     assert!(output.contains("telemt_relay_idle_soft_mark_total 1"));
     assert!(output.contains("telemt_relay_idle_hard_close_total 1"));
     assert!(output.contains("telemt_relay_pressure_evict_total 1"));

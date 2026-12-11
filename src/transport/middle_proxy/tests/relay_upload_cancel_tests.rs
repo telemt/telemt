@@ -333,3 +333,84 @@ async fn zero_timeout_without_disable_still_waits_then_delivers_once() {
     ));
     assert!(upload.writer.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn c2me_byte_and_slot_waits_share_one_admission_budget() {
+    for (wait_ms, expire) in [(100, true), (100, false), (0, false)] {
+        let mut upload = Upload::new(wait_ms).await;
+        let writer_capacity = upload.writer_bytes.available_permits();
+        let writer = upload.fill_slots().await;
+        let bytes = hold_all(&upload.client_bytes);
+        let stats = upload.relay.stats.clone();
+        let start = tokio::time::Instant::now();
+        upload.relay.send_frame().await;
+        let release_ms = if wait_ms == 0 { 1_000 } else { 98 };
+        tokio::time::sleep_until(start + Duration::from_millis(release_ms)).await;
+        assert_eq!(stats.get_user_quota_used(USER), (SLOTS as u64 + 3) * FRAME);
+        assert_eq!(stats.get_me_c2me_send_full_total(), 0);
+        drop(bytes);
+        settle_ready_work().await;
+        assert_eq!(stats.get_me_c2me_send_full_total(), 1);
+        assert_eq!(stats.get_me_c2me_send_timeout_total(), 0);
+        assert_eq!(
+            upload.client_bytes.available_permits(),
+            upload.capacity - SLOTS - 2
+        );
+
+        if expire {
+            // Sample once per virtual millisecond until the relay observes expiry.
+            while stats.get_me_c2me_send_timeout_total() == 0
+                && start.elapsed() < Duration::from_millis(2 * wait_ms)
+            {
+                settle_ready_work().await;
+            }
+            assert_eq!(stats.get_me_c2me_send_timeout_total(), 1);
+            assert!(
+                (100..=101).contains(&start.elapsed().as_millis()),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!(
+                upload.client_bytes.available_permits(),
+                upload.capacity - SLOTS - 1
+            );
+            assert_eq!(upload.relay.buffers.in_use(), SLOTS + 1);
+        } else if wait_ms == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(stats.get_me_c2me_send_timeout_total(), 0);
+        }
+
+        drop(writer);
+        // The sender and every previously queued command must still drain once.
+        for _ in 0..SLOTS + 1 + usize::from(!expire) {
+            let Some(WriterCommand::ProxyReq(data)) =
+                timeout(Duration::from_secs(1), upload.writer.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected an admitted frame");
+            };
+            assert_eq!(data.payload.as_ref(), &[0x42; FRAME as usize]);
+        }
+        if expire {
+            assert!(
+                matches!(upload.relay.finish().await, Err(ProxyError::Proxy(msg)) if msg == "ME sender queue timeout")
+            );
+        } else {
+            upload.relay.client.shutdown().await.unwrap();
+            upload.relay.finish().await.unwrap();
+            assert!(matches!(
+                upload.writer.try_recv(),
+                Ok(WriterCommand::ControlAndFlush(_))
+            ));
+        }
+        assert!(upload.writer.is_empty());
+        assert_eq!(upload.client_bytes.available_permits(), upload.capacity);
+        assert_eq!(upload.writer_bytes.available_permits(), writer_capacity);
+        assert_eq!(upload.relay.buffers.in_use(), 0);
+        assert_eq!(stats.get_me_c2me_send_timeout_total(), u64::from(expire));
+        assert_eq!(stats.get_me_c2me_send_closed_total(), 0);
+        assert_eq!(stats.get_me_child_join_timeout_total(), 0);
+        assert_eq!(stats.get_me_child_abort_total(), 0);
+    }
+}

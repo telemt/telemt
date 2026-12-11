@@ -293,6 +293,7 @@ pub struct Stats {
     me_c2me_send_full_total: AtomicU64,
     me_c2me_send_high_water_total: AtomicU64,
     me_c2me_send_timeout_total: AtomicU64,
+    me_c2me_send_closed_total: AtomicU64,
     me_d2c_batch_timeout_armed_total: AtomicU64,
     me_d2c_batch_timeout_fired_total: AtomicU64,
     me_writer_pick_sorted_rr_success_try_total: AtomicU64,

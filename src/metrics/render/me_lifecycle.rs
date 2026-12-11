@@ -431,6 +431,15 @@ pub(super) fn render(out: &mut String, stats: &Stats, me_allows_normal: bool) {
             0
         }
     );
+    let _ = writeln!(
+        out,
+        "telemt_me_c2me_enqueue_events_total{{event=\"closed\"}} {}",
+        if me_allows_normal {
+            stats.get_me_c2me_send_closed_total()
+        } else {
+            0
+        }
+    );
 
     let _ = writeln!(
         out,
