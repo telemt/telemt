@@ -7,6 +7,9 @@ use crate::transport::middle_proxy::codec::{WriterCommand, build_control_payload
 use crate::transport::middle_proxy::registry::ConnMeta;
 use tokio::sync::{Semaphore, mpsc};
 
+#[path = "relay_upload_memory.rs"]
+mod memory;
+
 const USER: &str = "completion-test";
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const SLOTS: usize = 128;
@@ -25,12 +28,16 @@ struct Upload {
 
 impl Upload {
     async fn new(send_timeout_ms: u64) -> Self {
-        let shared = ProxySharedState::new();
-        shared.stage_user(USER, SECRET, true).unwrap();
-        let registration = shared.register_user_session(USER, 1).unwrap();
         let mut config = ProxyConfig::default();
         config.general.me_c2me_channel_capacity = SLOTS;
         config.general.me_c2me_send_timeout_ms = send_timeout_ms;
+        Self::with_buffers(config, Arc::new(BufferPool::new())).await
+    }
+
+    async fn with_buffers(mut config: ProxyConfig, buffers: Arc<BufferPool>) -> Self {
+        let shared = ProxySharedState::new();
+        shared.stage_user(USER, SECRET, true).unwrap();
+        let registration = shared.register_user_session(USER, 1).unwrap();
         config.general.me_route_blocking_send_timeout_ms = 5_000;
         config.access.user_data_quota.insert(USER.into(), u64::MAX);
         let mut relay = RelayFixture::with_config(
@@ -38,6 +45,7 @@ impl Upload {
             config,
             shared.clone(),
             registration.token(),
+            buffers,
         )
         .await;
         let registry = &relay.pool.registry;

@@ -41,6 +41,7 @@ impl RelayFixture {
             ProxyConfig::default(),
             ProxySharedState::new(),
             CancellationToken::new(),
+            Arc::new(BufferPool::new()),
         )
         .await
     }
@@ -50,6 +51,7 @@ impl RelayFixture {
         mut config: ProxyConfig,
         shared: Arc<ProxySharedState>,
         cancel: CancellationToken,
+        buffers: Arc<BufferPool>,
     ) -> Self {
         let mut pool = make_pool().await;
         let route = Arc::get_mut(&mut Arc::get_mut(&mut pool).unwrap().route_runtime).unwrap();
@@ -66,7 +68,6 @@ impl RelayFixture {
         config.timeouts.relay_client_idle_soft_secs = 60;
         config.timeouts.relay_client_idle_hard_secs = 120;
         let routes = RouteRuntimeController::new(RelayRouteMode::Middle);
-        let buffers = Arc::new(BufferPool::new());
         // This isolated pool has no other registrants; reserve the preceding ID.
         let (preceding_id, _) = pool.registry.register().await;
         pool.registry.unregister(preceding_id).await;
