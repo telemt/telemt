@@ -6,7 +6,8 @@ pub(super) struct TlsClientValidation {
     pub(super) session_id_len: usize,
     pub(super) user: String,
     pub(super) secret: [u8; ACCESS_SECRET_BYTES],
-    pub(super) user_id: Option<u32>,
+    /// Secret-derived hint key of the matched snapshot entry, if any.
+    pub(super) hint_key: Option<u64>,
 }
 
 pub(super) async fn validate_tls_client(
@@ -17,12 +18,12 @@ pub(super) async fn validate_tls_client(
     preferred_user_hint: Option<&str>,
     client_sni: &Option<String>,
 ) -> Option<TlsClientValidation> {
-    let mut validation_digest = [0u8; tls::TLS_DIGEST_LEN];
+    let validation_digest: [u8; tls::TLS_DIGEST_LEN];
     let mut validation_session_id = [0u8; 32];
-    let mut validation_session_id_len = 0usize;
-    let mut validated_user = String::new();
+    let validation_session_id_len: usize;
+    let validated_user: String;
     let mut validated_secret = [0u8; ACCESS_SECRET_BYTES];
-    let mut validated_user_id: Option<u32> = None;
+    let mut validated_hint_key: Option<u64> = None;
 
     if let Some(snapshot) = config.runtime_user_auth() {
         let parsed = match parse_tls_auth_material(
@@ -58,193 +59,87 @@ pub(super) async fn validate_tls_client(
             .as_deref()
             .and_then(|sni| snapshot.sni_initial_candidates(sni));
 
-        let has_hint = sticky_ip_candidates.is_some_and(|ids| !ids.is_empty())
-            || preferred_user_id.is_some()
-            || sticky_sni_candidates.is_some_and(|ids| !ids.is_empty())
-            || sticky_prefix_candidates.is_some_and(|ids| !ids.is_empty())
-            || sni_candidates.is_some_and(|ids| !ids.is_empty())
-            || sni_initial_candidates.is_some_and(|ids| !ids.is_empty());
         let overload = auth_probe_saturation_is_throttled_in(shared, Instant::now());
-        let candidate_budget = budget_for_validation(snapshot.entries().len(), overload, has_hint);
 
-        let mut tried_user_ids = [u32::MAX; CANDIDATE_HINT_TRACK_CAP];
-        let mut tried_len = 0usize;
-        let mut validation_checks = 0usize;
-        let mut budget_exhausted = false;
+        // Every id below is resolved against `snapshot`, the same snapshot the
+        // scan validates against, so a reload cannot redirect a hint.
+        let preferred_ids = preferred_user_id.map(|user_id| [user_id]);
+        let mut hint_lists: Vec<&[u32]> = Vec::with_capacity(6 + RECENT_USER_RING_SCAN_LIMIT);
+        hint_lists.extend(sticky_ip_candidates);
+        hint_lists.extend(preferred_ids.as_ref().map(|ids| ids.as_slice()));
+        hint_lists.extend(sticky_sni_candidates);
+        hint_lists.extend(sticky_prefix_candidates);
+        hint_lists.extend(sni_candidates);
+        hint_lists.extend(sni_initial_candidates);
+        recent_hint_lists_in(shared, snapshot, &mut hint_lists);
 
-        macro_rules! try_user_id {
-            ($user_id:expr) => {{
-                if validation_checks >= candidate_budget {
-                    budget_exhausted = true;
-                    false
-                } else if !mark_candidate_if_new(&mut tried_user_ids, &mut tried_len, $user_id) {
-                    false
-                } else if let Some(entry) = snapshot.entry_by_id($user_id) {
-                    validation_checks = validation_checks.saturating_add(1);
-                    if let Some(candidate) =
-                        validate_tls_secret_candidate(&parsed, handshake, &entry.secret)
-                    {
-                        validation_digest = candidate.digest;
-                        validation_session_id = candidate.session_id;
-                        validation_session_id_len = candidate.session_id_len;
-                        validated_secret.copy_from_slice(&entry.secret);
-                        validated_user = entry.user.clone();
-                        validated_user_id = Some($user_id);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }};
-        }
-
-        let mut matched = false;
-        if let Some(candidate_ids) = sticky_ip_candidates {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if !matched && let Some(user_id) = preferred_user_id {
-            matched = try_user_id!(user_id);
-        }
-
-        if !matched && let Some(candidate_ids) = sticky_sni_candidates {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if !matched && let Some(candidate_ids) = sticky_prefix_candidates {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if !matched
-            && !budget_exhausted
-            && let Some(candidate_ids) = sni_candidates
-        {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if !matched
-            && !budget_exhausted
-            && let Some(candidate_ids) = sni_initial_candidates
-        {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if !matched && !budget_exhausted {
-            let ring = &shared.handshake.recent_user_ring;
-            if !ring.is_empty() {
-                let next_seq = shared
-                    .handshake
-                    .recent_user_ring_seq
-                    .load(Ordering::Relaxed);
-                let scan_limit = ring.len().min(RECENT_USER_RING_SCAN_LIMIT);
-                'recent_hints: for offset in 0..scan_limit {
-                    let idx = (next_seq as usize + ring.len() - 1 - offset) % ring.len();
-                    let hint_key = ring[idx].load(Ordering::Relaxed);
-                    if hint_key == 0 {
-                        continue;
-                    }
-                    if let Some(candidate_ids) = snapshot.candidate_ids_by_hint_key(hint_key) {
-                        for &user_id in candidate_ids {
-                            if try_user_id!(user_id) {
-                                matched = true;
-                                break 'recent_hints;
-                            }
-                            if budget_exhausted {
-                                break 'recent_hints;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !matched && !budget_exhausted {
-            for idx in 0..snapshot.entries().len() {
-                let Some(user_id) = u32::try_from(idx).ok() else {
-                    break;
-                };
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
+        let (scan, validation_checks) =
+            scan_auth_candidates(shared, snapshot, &hint_lists, true, |entry| {
+                validate_tls_secret_candidate(&parsed, handshake, &entry.secret)
+            })
+            .await;
+        drop(hint_lists);
 
         shared
             .handshake
             .auth_expensive_checks_total
             .fetch_add(validation_checks as u64, Ordering::Relaxed);
-        if budget_exhausted {
-            shared
-                .handshake
-                .auth_budget_exhausted_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
 
-        if !matched {
-            let failure_now = Instant::now();
-            auth_probe_note_expensive_invalid_scan_in(
-                shared,
-                failure_now,
-                validation_checks,
-                overload,
-            );
-            auth_probe_record_failure_in(shared, peer.ip(), failure_now);
-            maybe_apply_server_hello_delay(config).await;
-            debug!(
-                peer = %peer,
-                ignore_time_skew = config.access.ignore_time_skew,
-                budget_exhausted = budget_exhausted,
-                candidate_budget = candidate_budget,
-                validation_checks = validation_checks,
-                "TLS handshake validation failed - no matching user, time skew, or budget exhausted"
-            );
-            return None;
+        match scan {
+            CandidateScan::Matched { user_id, value } => {
+                let Some(entry) = snapshot.entry_by_id(user_id) else {
+                    unreachable!("scan only matches ids of its snapshot");
+                };
+                validation_digest = value.digest;
+                validation_session_id = value.session_id;
+                validation_session_id_len = value.session_id_len;
+                validated_secret.copy_from_slice(&entry.secret);
+                validated_user = entry.user.clone();
+                validated_hint_key = Some(entry.hint_key);
+            }
+            CandidateScan::NoMatch => {
+                let failure_now = Instant::now();
+                auth_probe_note_expensive_invalid_scan_in(
+                    shared,
+                    failure_now,
+                    validation_checks,
+                    overload,
+                );
+                auth_probe_record_failure_in(shared, peer.ip(), failure_now);
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    ignore_time_skew = config.access.ignore_time_skew,
+                    validation_checks = validation_checks,
+                    "TLS handshake validation failed - no matching user or time skew"
+                );
+                return None;
+            }
+            CandidateScan::Refused(refusal) => {
+                // Overload, not a bad secret: no per-IP failure is recorded.
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    refusal = ?refusal,
+                    validation_checks = validation_checks,
+                    "TLS handshake refused: authentication scan admission unavailable"
+                );
+                return None;
+            }
+            CandidateScan::DeadlineExceeded => {
+                shared
+                    .handshake
+                    .auth_budget_exhausted_total
+                    .fetch_add(1, Ordering::Relaxed);
+                auth_probe_note_saturation_in(shared, Instant::now());
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    validation_checks = validation_checks,
+                    "TLS handshake refused: authentication scan deadline exceeded"
+                );
+                return None;
+            }
         }
     } else {
         let secrets = decode_user_secrets_in(shared, config, preferred_user_hint);
@@ -305,6 +200,6 @@ pub(super) async fn validate_tls_client(
         session_id_len: validation_session_id_len,
         user: validated_user,
         secret: validated_secret,
-        user_id: validated_user_id,
+        hint_key: validated_hint_key,
     })
 }
