@@ -157,177 +157,100 @@ where
             sticky_prefix_hint.and_then(|hint_key| snapshot.candidate_ids_by_hint_key(hint_key));
         let preferred_user_id = preferred_user.and_then(|user| snapshot.user_id_by_name(user));
         let exact_user_id = exact_user.and_then(|user| snapshot.user_id_by_name(user));
-        let has_hint = sticky_ip_candidates.is_some_and(|ids| !ids.is_empty())
-            || sticky_prefix_candidates.is_some_and(|ids| !ids.is_empty())
-            || preferred_user_id.is_some()
-            || exact_user_id.is_some();
         let overload = auth_probe_saturation_is_throttled_in(shared, Instant::now());
-        let candidate_budget = budget_for_validation(snapshot.entries().len(), overload, has_hint);
 
-        let mut tried_user_ids = [u32::MAX; CANDIDATE_HINT_TRACK_CAP];
-        let mut tried_len = 0usize;
-        let mut validation_checks = 0usize;
-        let mut budget_exhausted = false;
-
-        let mut matched_user = String::new();
-        let mut matched_user_id = None;
-        let mut matched_validation = None;
-
-        macro_rules! try_user_id {
-            ($user_id:expr) => {{
-                if validation_checks >= candidate_budget {
-                    budget_exhausted = true;
-                    false
-                } else if !mark_candidate_if_new(&mut tried_user_ids, &mut tried_len, $user_id) {
-                    false
-                } else if let Some(entry) = snapshot.entry_by_id($user_id) {
-                    validation_checks = validation_checks.saturating_add(1);
-                    if let Some(validation) = validate_mtproto_secret_candidate(
-                        handshake,
-                        &dec_prekey,
-                        dec_iv,
-                        &enc_prekey,
-                        enc_iv,
-                        &entry.secret,
-                        config,
-                        is_tls,
-                        mode_policy,
-                    ) {
-                        matched_user = entry.user.clone();
-                        matched_user_id = Some($user_id);
-                        matched_validation = Some(validation);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            }};
-        }
-
-        let mut matched = exact_user_id.is_some_and(|user_id| try_user_id!(user_id));
-        if exact_user.is_none()
-            && let Some(candidate_ids) = sticky_ip_candidates
-        {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
+        // Every id below is resolved against `snapshot`, the same snapshot the
+        // scan validates against, so a reload cannot redirect a hint.
+        let exact_ids = exact_user_id.map(|user_id| [user_id]);
+        let preferred_ids = preferred_user_id.map(|user_id| [user_id]);
+        let mut hint_lists: Vec<&[u32]> = Vec::with_capacity(4 + RECENT_USER_RING_SCAN_LIMIT);
+        if exact_user.is_some() {
+            if let Some(ids) = exact_ids.as_ref() {
+                hint_lists.push(ids);
             }
+        } else {
+            hint_lists.extend(sticky_ip_candidates);
+            hint_lists.extend(preferred_ids.as_ref().map(|ids| ids.as_slice()));
+            hint_lists.extend(sticky_prefix_candidates);
+            recent_hint_lists_in(shared, snapshot, &mut hint_lists);
         }
 
-        if exact_user.is_none()
-            && !matched
-            && let Some(user_id) = preferred_user_id
-        {
-            matched = try_user_id!(user_id);
-        }
-
-        if exact_user.is_none()
-            && !matched
-            && let Some(candidate_ids) = sticky_prefix_candidates
-        {
-            for &user_id in candidate_ids {
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
-
-        if exact_user.is_none() && !matched && !budget_exhausted {
-            let ring = &shared.handshake.recent_user_ring;
-            if !ring.is_empty() {
-                let next_seq = shared
-                    .handshake
-                    .recent_user_ring_seq
-                    .load(Ordering::Relaxed);
-                let scan_limit = ring.len().min(RECENT_USER_RING_SCAN_LIMIT);
-                'recent_hints: for offset in 0..scan_limit {
-                    let idx = (next_seq as usize + ring.len() - 1 - offset) % ring.len();
-                    let hint_key = ring[idx].load(Ordering::Relaxed);
-                    if hint_key == 0 {
-                        continue;
-                    }
-                    if let Some(candidate_ids) = snapshot.candidate_ids_by_hint_key(hint_key) {
-                        for &user_id in candidate_ids {
-                            if try_user_id!(user_id) {
-                                matched = true;
-                                break 'recent_hints;
-                            }
-                            if budget_exhausted {
-                                break 'recent_hints;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if exact_user.is_none() && !matched && !budget_exhausted {
-            for idx in 0..snapshot.entries().len() {
-                let Some(user_id) = u32::try_from(idx).ok() else {
-                    break;
-                };
-                if try_user_id!(user_id) {
-                    matched = true;
-                    break;
-                }
-                if budget_exhausted {
-                    break;
-                }
-            }
-        }
+        let (scan, validation_checks) = scan_auth_candidates(
+            shared,
+            snapshot,
+            &hint_lists,
+            exact_user.is_none(),
+            |entry| {
+                validate_mtproto_secret_candidate(
+                    handshake,
+                    &dec_prekey,
+                    dec_iv,
+                    &enc_prekey,
+                    enc_iv,
+                    &entry.secret,
+                    config,
+                    is_tls,
+                    mode_policy,
+                )
+            },
+        )
+        .await;
+        drop(hint_lists);
 
         shared
             .handshake
             .auth_expensive_checks_total
             .fetch_add(validation_checks as u64, Ordering::Relaxed);
-        if budget_exhausted {
-            shared
-                .handshake
-                .auth_budget_exhausted_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
 
-        if !matched {
-            let failure_now = Instant::now();
-            auth_probe_note_expensive_invalid_scan_in(
-                shared,
-                failure_now,
-                validation_checks,
-                overload,
-            );
-            auth_probe_record_failure_in(shared, peer.ip(), failure_now);
-            maybe_apply_server_hello_delay(config).await;
-            debug!(
-                peer = %peer,
-                budget_exhausted = budget_exhausted,
-                candidate_budget = candidate_budget,
-                validation_checks = validation_checks,
-                "MTProto handshake: no matching user found"
-            );
-            return HandshakeResult::BadClient { reader, writer };
-        }
-
-        let Some(validation) = matched_validation else {
-            auth_probe_record_failure_in(shared, peer.ip(), Instant::now());
-            maybe_apply_server_hello_delay(config).await;
-            warn!(
-                peer = %peer,
-                user = %matched_user,
-                "MTProto handshake matched user without validation material"
-            );
-            return HandshakeResult::BadClient { reader, writer };
+        let (matched_user_id, validation) = match scan {
+            CandidateScan::Matched { user_id, value } => (user_id, value),
+            CandidateScan::NoMatch => {
+                let failure_now = Instant::now();
+                auth_probe_note_expensive_invalid_scan_in(
+                    shared,
+                    failure_now,
+                    validation_checks,
+                    overload,
+                );
+                auth_probe_record_failure_in(shared, peer.ip(), failure_now);
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    validation_checks = validation_checks,
+                    "MTProto handshake: no matching user found"
+                );
+                return HandshakeResult::BadClient { reader, writer };
+            }
+            CandidateScan::Refused(refusal) => {
+                // Overload, not a bad secret: no per-IP failure is recorded.
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    refusal = ?refusal,
+                    validation_checks = validation_checks,
+                    "MTProto handshake refused: authentication scan admission unavailable"
+                );
+                return HandshakeResult::BadClient { reader, writer };
+            }
+            CandidateScan::DeadlineExceeded => {
+                shared
+                    .handshake
+                    .auth_budget_exhausted_total
+                    .fetch_add(1, Ordering::Relaxed);
+                auth_probe_note_saturation_in(shared, Instant::now());
+                maybe_apply_server_hello_delay(config).await;
+                debug!(
+                    peer = %peer,
+                    validation_checks = validation_checks,
+                    "MTProto handshake refused: authentication scan deadline exceeded"
+                );
+                return HandshakeResult::BadClient { reader, writer };
+            }
         };
+        let Some(matched_entry) = snapshot.entry_by_id(matched_user_id) else {
+            unreachable!("scan only matches ids of its snapshot");
+        };
+        let matched_user = matched_entry.user.clone();
 
         if config
             .access
@@ -380,12 +303,8 @@ where
         );
 
         auth_probe_record_success_in(shared, peer.ip());
-        if let Some(user_id) = matched_user_id {
-            if let Some(entry) = snapshot.entry_by_id(user_id) {
-                sticky_hint_record_success_in(shared, peer.ip(), entry.hint_key, None);
-                record_recent_user_success_in(shared, entry.hint_key);
-            }
-        }
+        sticky_hint_record_success_in(shared, peer.ip(), matched_entry.hint_key, None);
+        record_recent_user_success_in(shared, matched_entry.hint_key);
 
         let max_pending = config.general.crypto_pending_buffer;
         return HandshakeResult::Success((

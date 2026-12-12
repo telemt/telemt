@@ -105,7 +105,7 @@ pub(super) fn render(
 
     let _ = writeln!(
         out,
-        "# HELP telemt_auth_budget_exhausted_total Handshake validations that hit authentication candidate budget limits"
+        "# HELP telemt_auth_budget_exhausted_total Handshake validations whose admitted user scan hit its processing deadline before checking every candidate"
     );
     let _ = writeln!(out, "# TYPE telemt_auth_budget_exhausted_total counter");
     let _ = writeln!(
@@ -119,6 +119,47 @@ pub(super) fn render(
         } else {
             0
         }
+    );
+
+    let admission = &shared_state.handshake.auth_scan_admission;
+    let _ = writeln!(
+        out,
+        "# HELP telemt_auth_scan_admission_refused_total Handshakes refused because full user-scan admission was unavailable (queue full or wait timeout)"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE telemt_auth_scan_admission_refused_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "telemt_auth_scan_admission_refused_total {}",
+        if core_enabled {
+            admission.refused_total()
+        } else {
+            0
+        }
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP telemt_auth_scan_active Full user scans currently holding an admission permit"
+    );
+    let _ = writeln!(out, "# TYPE telemt_auth_scan_active gauge");
+    let _ = writeln!(
+        out,
+        "telemt_auth_scan_active {}",
+        if core_enabled { admission.active() } else { 0 }
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP telemt_auth_scan_queued Handshakes waiting for full user-scan admission"
+    );
+    let _ = writeln!(out, "# TYPE telemt_auth_scan_queued gauge");
+    let _ = writeln!(
+        out,
+        "telemt_auth_scan_queued {}",
+        if core_enabled { admission.queued() } else { 0 }
     );
 
     let _ = writeln!(

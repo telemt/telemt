@@ -43,6 +43,7 @@ use rand::RngExt;
 // - tls_validation: bounded user candidate validation.
 mod auth_candidates;
 mod auth_probe;
+mod auth_scan;
 mod mtproto;
 mod nonce;
 mod session;
@@ -52,9 +53,11 @@ mod tls_validation;
 
 use self::auth_candidates::*;
 use self::auth_probe::*;
+use self::auth_scan::*;
 use self::tls_auth::{parse_tls_auth_material, validate_tls_secret_candidate};
 
 pub(crate) use self::auth_probe::{AuthProbeSaturationState, AuthProbeState};
+pub(crate) use self::auth_scan::AuthScanAdmission;
 #[cfg(test)]
 pub use self::mtproto::handle_mtproto_handshake;
 pub(crate) use self::mtproto::handle_mtproto_handshake_for_web_user;
@@ -100,9 +103,6 @@ const AUTH_PROBE_SATURATION_GRACE_FAILS: u32 = 2;
 pub(super) const STICKY_HINT_MAX_ENTRIES: usize = 256;
 #[cfg(not(test))]
 pub(super) const STICKY_HINT_MAX_ENTRIES: usize = 65_536;
-const CANDIDATE_HINT_TRACK_CAP: usize = 64;
-const OVERLOAD_CANDIDATE_BUDGET_HINTED: usize = 16;
-const OVERLOAD_CANDIDATE_BUDGET_UNHINTED: usize = 8;
 const EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD: usize = 64;
 const RECENT_USER_RING_SCAN_LIMIT: usize = 32;
 
@@ -152,6 +152,10 @@ impl TlsResponseWriteOptions {
 #[cfg(test)]
 #[path = "tests/handshake_security_tests.rs"]
 mod security_tests;
+
+#[cfg(test)]
+#[path = "tests/handshake_auth_scan_tests.rs"]
+mod auth_scan_tests;
 
 #[cfg(test)]
 #[path = "tests/handshake_adversarial_tests.rs"]

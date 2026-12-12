@@ -369,6 +369,9 @@ async fn test_render_empty_stats() {
     assert!(output.contains("telemt_handshake_timeouts_total 0"));
     assert!(output.contains("telemt_auth_expensive_checks_total 0"));
     assert!(output.contains("telemt_auth_budget_exhausted_total 0"));
+    assert!(output.contains("telemt_auth_scan_admission_refused_total 0"));
+    assert!(output.contains("telemt_auth_scan_active 0"));
+    assert!(output.contains("telemt_auth_scan_queued 0"));
     assert!(output.contains("telemt_user_unique_ips_current{user="));
     assert!(output.contains("telemt_user_unique_ips_recent_window{user="));
     for (scope, direction, operation, _) in CAS_CONTENTION_SERIES {
@@ -433,6 +436,9 @@ async fn test_render_has_type_annotations() {
     assert!(output.contains("# TYPE telemt_handshake_failures_by_class_total counter"));
     assert!(output.contains("# TYPE telemt_auth_expensive_checks_total counter"));
     assert!(output.contains("# TYPE telemt_auth_budget_exhausted_total counter"));
+    assert!(output.contains("# TYPE telemt_auth_scan_admission_refused_total counter"));
+    assert!(output.contains("# TYPE telemt_auth_scan_active gauge"));
+    assert!(output.contains("# TYPE telemt_auth_scan_queued gauge"));
     assert!(output.contains("# TYPE telemt_upstream_connect_attempt_total counter"));
     assert!(output.contains("# TYPE telemt_me_rpc_proxy_req_signal_sent_total counter"));
     assert!(output.contains("# TYPE telemt_me_idle_close_by_peer_total counter"));

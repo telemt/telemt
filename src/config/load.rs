@@ -47,7 +47,7 @@ use self::normalize::{
     normalize_exclusive_mask_target, normalize_mask_host_to_ascii, parse_exclusive_mask_target,
     push_unique_nonempty, sanitize_ad_tag,
 };
-pub(crate) use self::runtime_auth::UserAuthSnapshot;
+pub(crate) use self::runtime_auth::{UserAuthEntry, UserAuthSnapshot};
 use self::strict_keys::handle_unknown_config_keys;
 use self::validation::{
     normalize_upstream_family_policy, validate_listener_runtime_profiles, validate_logging_config,
