@@ -581,6 +581,10 @@ mod data_continuity;
 mod peer_close_tests;
 
 #[cfg(test)]
+#[path = "tests/reader_route_wait.rs"]
+mod route_wait_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

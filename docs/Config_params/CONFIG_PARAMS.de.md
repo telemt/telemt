@@ -625,7 +625,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     ```
 ## me_c2me_channel_capacity
   - **Einschränkungen / Validierung**: Muss innerhalb von `1..=8192` liegen.
-  - **Beschreibung**: Kapazität der Befehlswarteschlange pro Client (Client-Leser -> ME Absender).
+  - **Beschreibung**: Anzahl der Plätze in der Befehlswarteschlange pro Client zum ME-Sender. Werte von `1` bis `127` bleiben in der Konfiguration erhalten. Zur Laufzeit hat die Warteschlange dann `128` Plätze. In diesem Fall protokolliert Telemt die konfigurierte und die tatsächliche Kapazität einmal beim Start und bei jeder Aktivierung einer neuen Generation. Das Bytebudget umfasst vier Einheiten zu je 16 KiB pro tatsächlichem Platz und reicht immer für mindestens einen [Frame maximaler Größe](#max_client_frame).
   - **Beispiel**:
 
     ```toml
@@ -634,7 +634,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     ```
 ## me_c2me_send_timeout_ms
   - **Einschränkungen / Validierung**: `0..=60000` (Millisekunden).
-  - **Beschreibung**: Maximale Wartezeit für das Einreihen von Client-Befehlen in die Warteschlange ME, wenn die Warteschlange pro Client voll ist (`0` behält die veraltete unbegrenzte Wartezeit bei).
+  - **Beschreibung**: Eine gemeinsame Frist pro Befehl vom Client zum ME. Nach der Ratenbegrenzung und der Kontingentprüfung gilt sie für das Bytebudget und den Platz in der Warteschlange einer DATA-Nachricht. Bei `4000` bleiben nach 3500 ms Wartezeit auf das Bytebudget noch 500 ms für den Platz. Close erhält eine eigene Frist für einen Platz. Für das anschließende Schreiben zum ME gilt eine separate Frist. `0` hebt das Zeitlimit für das Einreihen auf. Die Sitzung kann weiterhin abgebrochen werden. Das Schließen des Kanals beendet das Warten auf einen Platz.
   - **Beispiel**:
 
     ```toml
@@ -643,7 +643,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     ```
 ## me_reader_route_data_wait_ms
   - **Einschränkungen / Validierung**: `0..=20` (Millisekunden).
-  - **Beschreibung**: Begrenzte Wartezeit für die Weiterleitung von ME DATEN an die Warteschlange pro Verbindung (`0` = keine Wartezeit).
+  - **Beschreibung**: Legt die Wartezeit des ME-Readers für DATA mit und ohne Fairshare fest. Pro Durchlauf gibt es bis zu drei Versuche. Bei jedem Versuch gilt die Wartezeit getrennt für das Bytebudget und anschließend für einen Platz in der Warteschlange der Verbindung. Beim Standardwert von `2` ms dauern drei volle Wartezeiten allein für einen Platz 6 ms. Bei `0` entfällt das Warten in beiden Schritten. Zwischen den Versuchen gibt der Reader die Ausführung ab. Ist Fairshare deaktiviert, schließt Telemt nach drei Fehlversuchen nur die betroffene Sitzung, auch bei deaktivierter Backpressure. ACKs warten nie und können bei voller Warteschlange verworfen werden, ohne die Sitzung zu schließen.
   - **Beispiel**:
 
     ```toml
@@ -1151,7 +1151,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_backpressure_enabled
   - **Einschränkungen / Validierung**: `bool`.
-  - **Beschreibung**: Ermöglicht Kanaldruck-abhängige Routensende-Timeouts.
+  - **Beschreibung**: Aktiviert den Überlastschutz im Fairshare-Scheduler. Bei Überlast kann er DATA ablehnen oder verwerfen und blockierte Verbindungen schließen. Bei beiden Einstellungen gilt für DATA im ME-Reader [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms).
   - **Beispiel**:
 
     ```toml
@@ -1160,7 +1160,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_fairshare_enabled
   - **Einschränkungen / Validierung**: `bool`.
-  - **Beschreibung**: Ermöglicht die Fair-Share-Routing-Zulassung für alle Writer.
+  - **Beschreibung**: Aktiviert Fairshare-Scheduling in jedem ME-Reader. Für jede Folge von Versuchen gilt [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). Ein blockierter Frame kann für einen späteren Durchlauf in der Warteschlange bleiben. Ohne eingehenden Datenverkehr verwendet der Timer für den nächsten Versuch denselben Wert, mindestens jedoch 1 ms. Wenn die ME-Gegenstelle eine Verbindung schließt, hat Telemt insgesamt bis zu 250 ms Zeit, die ausstehenden DATA-Frames in der richtigen Reihenfolge und anschließend die Abschlussmeldung einzureihen. Bleibt die Warteschlange blockiert, meldet das Relay einen Verbindungsverlust. Andere Verbindungen können währenddessen weiterarbeiten.
   - **Beispiel**:
 
     ```toml
@@ -1169,7 +1169,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_backpressure_base_timeout_ms
   - **Einschränkungen / Validierung**: Muss innerhalb von `1..=5000` (Millisekunden) liegen.
-  - **Beschreibung**: Basis-Gegendruck-Timeout in Millisekunden für ME Route-Channel-Senden.
+  - **Beschreibung**: Nur `ConnRegistry::route` verwendet dieses Zeitlimit für das Bytebudget sowie für einen Platz in der Warteschlange bei einer Belegung unterhalb des Schwellenwerts. Die Wartezeit des ME-Readers für DATA wird über [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms) eingestellt.
   - **Beispiel**:
 
     ```toml
@@ -1178,7 +1178,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_backpressure_high_timeout_ms
   - **Einschränkungen / Validierung**: Muss innerhalb von `1..=5000` (Millisekunden) und `>= me_route_backpressure_base_timeout_ms` liegen.
-  - **Beschreibung**: Zeitüberschreitung bei hohem Gegendruck in Millisekunden, wenn die Queue-Belegung über dem Watermark liegt.
+  - **Beschreibung**: Nur `ConnRegistry::route` verwendet dieses Zeitlimit für einen Platz in der Warteschlange, sobald die Belegung den Schwellenwert erreicht oder überschreitet. Auch bei voller Warteschlange gilt für DATA im ME-Reader [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms).
   - **Beispiel**:
 
     ```toml
@@ -1187,7 +1187,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_backpressure_high_watermark_pct
   - **Einschränkungen / Validierung**: Muss innerhalb von `1..=100` (Prozent) liegen.
-  - **Beschreibung**: Prozentualer Schwellenwert für die Queue-Belegung für den Wechsel zum Zeitlimit für hohen Gegendruck.
+  - **Beschreibung**: Sind alle Versuche eines Durchlaufs für DATA ausgeschöpft, erhöht der ME-Reader `telemt_me_route_drop_queue_full_profile_total` einmal. Bei einem Timeout für einen Platz zählt die Belegung zu Beginn der letzten Wartezeit. Ab dem Schwellenwert gilt `high`, darunter `base`. Ohne Wartezeit zählt eine volle Warteschlange als `base`. Scheitert die Reservierung am Bytebudget, gilt auch ohne Wartezeit `high`. Die Wartezeit im Reader richtet sich weiter nach [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). Nur `ConnRegistry::route` wechselt an diesem Schwellenwert das Zeitlimit.
   - **Beispiel**:
 
     ```toml
@@ -1952,7 +1952,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
 | [`client_mss_prefix`](#client_mss_prefix) | `String` | `""` | `✘` |
 | [`proxy_protocol`](#proxy_protocol) | `bool` | `false` | `✘` |
 | [`proxy_protocol_header_timeout_ms`](#proxy_protocol_header_timeout_ms) | `u64` | `500` | `✘` |
-| [`proxy_protocol_trusted_cidrs`](#proxy_protocol_trusted_cidrs) | `IpNetwork[]` | `[]` | `✘` |
+| [`proxy_protocol_trusted_cidrs`](#proxy_protocol_trusted_cidrs) | `IpNetwork[]` | `["0.0.0.0/0", "::/0"]` | `✘` |
 | [`metrics_port`](#metrics_port) | `u16` | — | `✘` |
 | [`metrics_listen`](#metrics_listen) | `String` | — | `✘` |
 | [`metrics_whitelist`](#metrics_whitelist) | `IpNetwork[]` | `["127.0.0.1/32", "::1/128"]` | `✘` |
@@ -2088,7 +2088,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
  – Wenn ausgelassen, werden standardmäßig „All Trust-CIDRs“ (`0.0.0.0/0` und `::/0`) verwendet.
  > In der Produktion hinter HAProxy/nginx sollten Sie lieber explizite vertrauenswürdige CIDRs festlegen, anstatt sich auf diesen Fallback zu verlassen.
  – Wenn explizit auf ein leeres Array festgelegt, werden alle PROXY-Header abgelehnt.
-  - **Beschreibung**: Vertrauenswürdige Quell-CIDRs dürfen PROXY Protokollheader bereitstellen (Sicherheitskontrolle).
+  - **Beschreibung**: Telemt prüft den direkten TCP-Peer in seiner ursprünglichen Adressfamilie, bevor es den PROXY-Header akzeptiert. Für IPv4-mapped IPv6 ist ein passendes IPv6-Netz erforderlich. Telemt normalisiert die Clientadresse aus dem akzeptierten Header und behält den Port bei. Native IPv6-Listener verwenden `IPV6_V6ONLY`.
   - **Beispiel**:
 
     ```toml
@@ -2121,6 +2121,8 @@ Bei allein gesetztem `metrics_port` versucht Telemt, IPv4- und IPv6-Loopback zu 
 
 Die Autorisierung prüft die IP des direkten Peers in Originalform und bei IPv4-mapped IPv6 auch in kanonischer IPv4-Form. Explizite IPv6-CIDRs bleiben gültig. Forwarded-Header gewähren keinen Zugriff.
 
+Telemt prüft die Liste beim Verbindungsaufbau und bei jeder Anfrage an `/metrics` oder `/beobachten`. Sobald ein Reload eine neue Generation aktiviert, gilt deren Liste ab der nächsten Anfrage auch für bestehende Keep-Alive-Verbindungen. Bei verweigertem Zugriff schließt Telemt die Verbindung ohne HTTP-Antwort. Eine explizit leere Liste (`[]`) erlaubt allen Peers den Zugriff.
+
   - **Einschränkungen / Validierung**: `IpNetwork[]`.
   - **Beschreibung**: CIDR-Allowlist für Metrik-Endpunktzugriff.
   - **Beispiel**:
@@ -2141,7 +2143,7 @@ Die Autorisierung prüft die IP des direkten Peers in Originalform und bei IPv4-
     ```
 ## accept_permit_timeout_ms
   - **Einschränkungen / Validierung**: `0..=60000` (Millisekunden). `0` behält das alte unbegrenzte Warteverhalten bei.
-  - **Beschreibung**: Maximale Wartezeit für den Erhalt einer Verbindungs-Slot-Genehmigung, bevor die akzeptierte Verbindung getrennt wird.
+  - **Beschreibung**: Maximale Wartezeit auf einen freien Verbindungsplatz. Bei einem Generationswechsel schließt Telemt auch bei `0` die TCP- und Unix-Sockets von MTProxy, die in der alten Generation noch auf einen Platz warten. Diese Schließungen zählen nicht als Zeitüberschreitungen.
   - **Beispiel**:
 
     ```toml
@@ -2324,7 +2326,7 @@ Siehe [API-Referenz](../Architecture/API/API.md) und
     ```
 ## whitelist
   - **Einschränkungen / Validierung**: `IpNetwork[]`.
-  - **Beschreibung**: CIDR-Allowlist darf auf API zugreifen.
+  - **Beschreibung**: Die API prüft den direkten TCP-Peer in seiner ursprünglichen Adressfamilie und ignoriert Weiterleitungsheader. Auf einem Dual-Stack-Socket benötigt `::ffff:127.0.0.1` ein passendes IPv6-Netz. Bei einer leeren Liste bestehen alle Adressen die IP-Prüfung. Die konfigurierte Header-Authentifizierung gilt weiterhin.
   - **Beispiel**:
 
     ```toml
@@ -2654,7 +2656,7 @@ Dies ist eine Paketform-Heuristik, keine authentifizierte Apple-Geräteerkennung
 
 ## web_trusted_proxy_cidrs (server.listeners)
   - **Einschränkungen / Validierung**: Nicht leeres CIDR-Array nur für WEB; ein `/0`-Netz wird abgelehnt. Für einen MTProxy-Listener ist das Feld ungültig.
-  - **Beschreibung**: Vertrauensgrenze für den unmittelbar vorgeschalteten NGINX- oder HAProxy-Peer. Tragen Sie nur Adressen ein, die diesen Listener direkt erreichen können, und veröffentlichen Sie den unverschlüsselten Listener niemals in einem nicht vertrauenswürdigen Netz.
+  - **Beschreibung**: Tragen Sie nur direkt verbundene NGINX- oder HAProxy-Peers in der vom Socket gemeldeten Adressfamilie ein. WEB-Listener für IPv6 verwenden `IPV6_V6ONLY`. Mehrfache `X-Forwarded-For`-Header und kommaseparierte Adresslisten werden auch bei vertrauenswürdigen Peers abgelehnt. Stellen Sie den unverschlüsselten Listener nur in einem vertrauenswürdigen Netz bereit.
 
 
 # [web]
@@ -3132,7 +3134,7 @@ Vor dem Hinzufügen von Mustern über die API muss `web.allow_wildcard_hosts` im
     ```
 ## tls_fetch
   - **Einschränkungen / Validierung**: Tabelle. Siehe Abschnitt `[censorship.tls_fetch]` unten.
-  - **Beschreibung**: Einstellungen für die TLS-Front-Metadatenstrategie (Bootstrap + Refresh-Verhalten für TLS-Emulationsdaten).
+  - **Beschreibung**: Steuert den Abruf von TLS-Front-Metadaten beim Start und bei Aktualisierungen. Für gespeicherte Profile bleibt das Intervall von 4–8 Stunden bestehen, auch wenn eine andere Domain noch das Standardprofil verwendet. Nur Domains mit Standardprofil erhalten zusätzliche Abrufversuche. Der erste erfolgt nach 15–30 Sekunden. Das Zeitfenster verdoppelt sich anschließend bis auf 5–10 Minuten.
   - **Beispiel**:
 
     ```toml
@@ -3568,7 +3570,7 @@ Wenn Backend oder Netzwerk stark bandbreitenbeschränkt sind, reduzieren Sie zue
     ```
 ## total_budget_ms
   - **Einschränkungen / Validierung**: Muss `> 0` (Millisekunden) sein.
-  - **Beschreibung**: Gesamtwanduhrbudget über alle TLS-Abrufversuche (ms).
+  - **Beschreibung**: Alle Domains eines TLS-Profilabrufs teilen sich dieses Zeitbudget (ms). Jede Laufzeitgeneration ruft die Profile von bis zu acht Domains gleichzeitig ab. Bei Zeitüberschreitung bleiben die Profile im Cache verfügbar. Bei mehr als acht Domains rücken die ersten acht dann ans Ende der Warteschlange. Beim Generationswechsel haben fehlende Profile Vorrang. Für die Aktivierung muss weiterhin für jede Domain ein vom Standardprofil abweichendes Profil vorliegen.
   - **Beispiel**:
 
     ```toml
@@ -3778,7 +3780,7 @@ Wenn Backend oder Netzwerk stark bandbreitenbeschränkt sind, reduzieren Sie zue
  – Verbindung von User `alice` und Quelle `198.51.100.10` -> durch diesen Regelsatz zulässig (keine Übereinstimmung)
 ## replay_check_len
   - **Einschränkungen / Validierung**: `usize`.
-  - **Beschreibung**: Speicherlänge des Wiedergabeschutzes (Anzahl der Einträge, die zur Duplikaterkennung verfolgt werden).
+  - **Beschreibung**: Für MTProto-Handshakes und TLS-Digests stehen jeweils 64 Cache-Segmente zur Verfügung. Jedes Segment fasst bis zu `max(1, floor(replay_check_len / 64))` Einträge einschließlich laufender TLS-Prüfungen. Ein volles Segment kann ältere Einträge vor Ablauf des Zeitfensters verdrängen.
   - **Beispiel**:
 
     ```toml
@@ -3787,7 +3789,9 @@ Wenn Backend oder Netzwerk stark bandbreitenbeschränkt sind, reduzieren Sie zue
     ```
 ## replay_window_secs
   - **Einschränkungen / Validierung**: `u64`.
-  - **Beschreibung**: Wiedergabeschutz-Zeitfenster in Sekunden.
+  - **Beschreibung**: Zeitfenster für den Replay-Schutz bei MTProto-Handshakes in Sekunden. Bei null werden diese Handshakes nicht gespeichert. Für TLS-Digests beträgt das Zeitfenster mindestens 120 Sekunden.
+
+    Beim Neuladen mit `instant` oder `drain` behalten die Einträge ihre ursprünglichen Ablaufzeiten, wenn Benutzernamen, zugehörige Secrets, `replay_check_len`, `replay_window_secs` und `ignore_time_skew` mit der aktiven Konfiguration übereinstimmen. Andernfalls startet die neue Generation mit einem leeren Replay-Cache.
   - **Beispiel**:
 
     ```toml
@@ -3808,6 +3812,8 @@ Wenn Backend oder Netzwerk stark bandbreitenbeschränkt sind, reduzieren Sie zue
 ## user_rate_limits
   - **Einschränkungen / Validierung**: Tabelle `username -> { up_bps, down_bps }`. Jede Richtung muss in `0..=100000000000` liegen; `0` bedeutet für diese Richtung unbegrenzt, und mindestens eine Richtung muss ungleich Null sein.
   - **Beschreibung**: Bandbreitenobergrenzen pro User in Bits/Sekunde für Upload (`up_bps`) und Download (`down_bps`).
+
+    Für jede Richtung gilt ein eigenes Budget. Bei einer positiven Rate `r` in Bit/s stehen pro 20-ms-Intervall `max(1, floor(r / 400))` ganze Bytes zur Verfügung. Bruchteile und ungenutzte Bytes verfallen am Ende des Intervalls. Werte von `1` bis `799` erlauben jeweils ein Byte pro Intervall (400 Bit/s bei kontinuierlicher Nachfrage), ab `800` sind es zunächst zwei Bytes. Vielfache von 400 Bit/s vermeiden Rundung. Der Proxy kann kurzzeitig mehr Daten übertragen und danach vor der nächsten Übertragung warten.
   - **Beispiel**:
 
     ```toml
@@ -3818,6 +3824,8 @@ Wenn Backend oder Netzwerk stark bandbreitenbeschränkt sind, reduzieren Sie zue
   - **API**: Das Feld ist über `GET/PATCH /v1/access/policy` verfügbar. Auslassen behält den Wert bei; `null` setzt einen Skalar auf den Typstandard zurück. Bei `cidr_rate_limits` werden Schlüssel zusammengeführt, ein null-Eintrag löscht eine Regel und `null` für die gesamte Map löscht alle Regeln. Ratenobjekte ersetzen beide Richtungen, angegeben in Bit pro Sekunde. Die Veröffentlichung erfolgt über den Watcher; die Antwort trennt die Snapshots `desired` und `effective`.
   - **Einschränkungen / Validierung**: Tabelle `CIDR oder Auto-Template -> { up_bps, down_bps }`. Jede Richtung muss in `0..=100000000000` liegen; `0` bedeutet für diese Richtung unbegrenzt, und mindestens eine Richtung muss ungleich Null sein. Explizite CIDR-Schlüssel müssen als `IpNetwork` parsbar sein; Auto-Template-Schlüssel müssen `*4/N` (`N=0..32`), `*6/N` (`N=0..128`) oder `*/N` (`N=0..32`) verwenden. Doppelte normalisierte Auto-Templates werden abgelehnt.
   - **Beschreibung**: Source-Subnetz-Bandbreitenlimits, die zusätzlich zu Per-User-Limits greifen. Explizite CIDR-Regeln verwenden Longest-Prefix-Wins und haben Vorrang vor Auto-Templates. Auto-Templates erzeugen Buckets lazy pro passendem Source-Subnetz: `*4/N` für IPv4, `*6/N` für IPv6 und `*/N` als Dual-Stack-Shorthand, bei dem IPv4 `/N` und IPv6 `/(N * 4)` nutzt.
+
+    [Dieselbe Rundung](#user_rate_limits) gilt für das gesamte Subnetz, bevor die Benutzer das Budget untereinander aufteilen. Bei einem Byte pro Intervall kann nur ein Benutzer dieses Byte erhalten. Der Wert `0` in einer Richtung lässt das jeweilige Benutzerlimit unverändert.
   - **Beispiel**:
 
     ```toml
