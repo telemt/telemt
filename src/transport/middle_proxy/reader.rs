@@ -585,6 +585,10 @@ mod peer_close_tests;
 mod route_wait_tests;
 
 #[cfg(test)]
+#[path = "tests/reader_head_of_line.rs"]
+mod head_of_line;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
