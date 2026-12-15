@@ -242,6 +242,7 @@ where
     // byte permits or a queue slot, including a blocked Close on client EOF.
     let relay = async {
         let mut route_watch_open = true;
+        let mut selected_cutover = None;
         let mut seen_pressure_seq = relay_pressure_event_seq_in(shared.as_ref());
         loop {
             if shared.conntrack_pressure_active() && !pressure_caps_applied {
@@ -277,9 +278,11 @@ where
                 ));
             }
 
-            if let Some(cutover) =
+            // Once the watch wins, the partial frame has been dropped. Commit to
+            // that snapshot even if another publication arrives before cleanup.
+            if let Some(cutover) = selected_cutover.or_else(|| {
                 affected_cutover_state(&route_rx, RelayRouteMode::Middle, route_snapshot.generation)
-            {
+            }) {
                 let delay = cutover_stagger_delay(session_id, cutover.generation);
                 warn!(
                     conn_id,
@@ -312,10 +315,20 @@ where
                     writer_completed = Some(joined);
                     break Ok(());
                 }
-                changed = route_rx.changed(), if route_watch_open => {
-                    if changed.is_err() {
-                        route_watch_open = false;
+                // Only a terminal cutover may interrupt the multi-read frame.
+                // A coalesced return to Middle or a closed watch keeps it alive.
+                Some(cutover) = async {
+                    while route_rx.changed().await.is_ok() {
+                        if let Some(state) = affected_cutover_state(
+                            &route_rx, RelayRouteMode::Middle, route_snapshot.generation,
+                        ) {
+                            return Some(state);
+                        }
                     }
+                    route_watch_open = false;
+                    None
+                }, if route_watch_open => {
+                    selected_cutover = Some(cutover);
                 }
                 payload_result = read_client_payload_with_idle_policy_in(
                     &mut crypto_reader,

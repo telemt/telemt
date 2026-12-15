@@ -414,3 +414,6 @@ async fn c2me_byte_and_slot_waits_share_one_admission_budget() {
         assert_eq!(stats.get_me_child_abort_total(), 0);
     }
 }
+
+#[path = "relay_route_changes.rs"]
+mod route_changes;
