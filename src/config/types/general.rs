@@ -301,6 +301,7 @@ pub struct GeneralConfig {
     pub me_route_backpressure_enabled: bool,
     /// Schedule flows fairly in each ME reader. Queued DATA can be retried in later passes.
     /// Each dispatch uses `me_reader_route_data_wait_ms`.
+    /// Disabling fairshare on reload keeps each existing DATA queue in use until it drains.
     #[serde(default = "default_me_route_fairshare_enabled")]
     pub me_route_fairshare_enabled: bool,
     /// Base wait in milliseconds for byte permits and below-threshold queue sends in

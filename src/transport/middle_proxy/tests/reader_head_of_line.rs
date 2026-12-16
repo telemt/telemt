@@ -20,7 +20,7 @@ const RPC_BYTES: usize = 32;
 // The driver and reader share one task. Returning to read after a single RPC
 // marks the end of its pass, including the last dispatch or queue-full yield.
 #[derive(Default)]
-struct Input {
+pub(super) struct Input {
     frame: Cell<Option<[u8; RPC_BYTES]>>,
     waiting: Cell<bool>,
 }
@@ -43,7 +43,7 @@ impl AsyncRead for &Input {
 }
 
 impl Input {
-    async fn pass(
+    pub(super) async fn pass(
         &self,
         mut reader: Pin<&mut impl Future<Output = Result<()>>>,
         frame: &[u8],
@@ -91,7 +91,7 @@ impl Flow {
     }
 }
 
-fn data(id: u64, number: u32) -> [u8; 20] {
+pub(super) fn data(id: u64, number: u32) -> [u8; 20] {
     let mut payload = [0; 20];
     payload[..4].copy_from_slice(&RPC_PROXY_ANS_U32.to_le_bytes());
     payload[8..16].copy_from_slice(&id.to_le_bytes());

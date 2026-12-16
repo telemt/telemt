@@ -62,8 +62,10 @@ fn should_close_on_queue_full_streak_with_policy(
     streak >= DATA_ROUTE_QUEUE_FULL_STARVATION_THRESHOLD
 }
 
-fn should_schedule_fairness_retry(snapshot: &WorkerFairnessSnapshot) -> bool {
-    snapshot.total_queued_bytes > 0
+fn should_schedule_fairness_retry(fairness: &WorkerFairnessState) -> bool {
+    // An empty DATA frame still needs a slot. Detached peer-close queues
+    // retain their byte charges but run independently of this reader.
+    fairness.runnable_flows() > 0
 }
 
 fn fairness_retry_delay(route_wait_ms: u64) -> Duration {
@@ -303,8 +305,7 @@ pub(crate) async fn reader_loop(
         let backpressure_enabled = route_backpressure_enabled.load(Ordering::Relaxed);
         let fairshare_enabled = route_fairshare_enabled.load(Ordering::Relaxed);
         fairness.set_backpressure_enabled(backpressure_enabled);
-        let fairness_has_backlog = should_schedule_fairness_retry(&fairness_snapshot);
-        let backlog_retry_enabled = fairness_has_backlog && fairness.runnable_flows() > 0;
+        let backlog_retry_enabled = should_schedule_fairness_retry(&fairness);
         let backlog_retry_delay =
             fairness_retry_delay(reader_route_data_wait_ms.load(Ordering::Relaxed));
         let mut retry_only = false;
@@ -420,7 +421,11 @@ pub(crate) async fn reader_loop(
                     stats.increment_me_route_drop_no_conn();
                     continue;
                 }
-                if fairshare_enabled {
+                // A reload can disable fairshare while this flow still has a retry
+                // queued. Keep its DATA in the same FIFO until that queue drains.
+                if fairshare_enabled
+                    || (fairness.runnable_flows() > 0 && fairness.has_pending_data(cid))
+                {
                     let admission = fairness.enqueue_data(cid, flags, data, Instant::now());
                     if !matches!(admission, AdmissionDecision::Admit) {
                         stats.increment_me_route_drop_queue_full();
@@ -589,6 +594,10 @@ mod route_wait_tests;
 mod head_of_line;
 
 #[cfg(test)]
+#[path = "tests/reader_fairshare_reload.rs"]
+mod fairshare_reload;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -598,7 +607,7 @@ mod tests {
     use crate::transport::middle_proxy::ConnRegistry;
 
     use super::{
-        MeResponse, RouteResult, WorkerFairnessSnapshot, fairness_retry_delay,
+        AdmissionDecision, MeResponse, RouteResult, WorkerFairnessState, fairness_retry_delay,
         is_data_route_queue_full, route_data_with_retry, should_close_on_fairshare_result,
         should_close_on_queue_full_streak_with_policy, should_close_on_route_result_for_ack,
         should_schedule_fairness_retry,
@@ -655,12 +664,22 @@ mod tests {
     }
 
     #[test]
-    fn fairness_retry_is_scheduled_only_when_queue_has_pending_bytes() {
-        let mut snapshot = WorkerFairnessSnapshot::default();
-        assert!(!should_schedule_fairness_retry(&snapshot));
-
-        snapshot.total_queued_bytes = 1;
-        assert!(should_schedule_fairness_retry(&snapshot));
+    fn fairness_retry_tracks_runnable_frames_including_empty_data() {
+        let now = std::time::Instant::now();
+        for data in [Bytes::from_static(b"a"), Bytes::new()] {
+            let mut fairness = WorkerFairnessState::new(Default::default(), now);
+            assert!(!should_schedule_fairness_retry(&fairness));
+            let len = data.len() as u64;
+            assert_eq!(
+                fairness.enqueue_data(1, 0, data, now),
+                AdmissionDecision::Admit
+            );
+            assert!(should_schedule_fairness_retry(&fairness));
+            let detached = fairness.take_peer_close_queue(1).unwrap();
+            assert_eq!(detached.len(), 1);
+            assert_eq!(fairness.snapshot().total_queued_bytes, len);
+            assert!(!should_schedule_fairness_retry(&fairness));
+        }
     }
 
     #[test]
