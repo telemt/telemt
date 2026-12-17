@@ -165,6 +165,23 @@ impl WorkerFairnessState {
         }
     }
 
+    /// Only an existing backlog can make an otherwise admissible frame
+    /// exceed the flow cap. Skip the lookup when even the worker total fits.
+    pub(crate) fn needs_flow_drain(&self, conn_id: u64, data_len: usize) -> bool {
+        let Some(room) = self
+            .config
+            .max_flow_queued_bytes
+            .checked_sub(data_len as u64)
+        else {
+            return false;
+        };
+        self.total_queued_bytes > room
+            && self
+                .flows
+                .get(&conn_id)
+                .is_some_and(|flow| flow.fairness.pending_bytes > room)
+    }
+
     pub(crate) fn enqueue_data(
         &mut self,
         conn_id: u64,
@@ -179,6 +196,13 @@ impl WorkerFairnessState {
             enqueued_at: now,
         };
         let frame_bytes = frame.queued_bytes();
+
+        // The deficit is capped at this same limit. Neither waiting nor
+        // shedding other flows could ever make this frame dispatchable.
+        if frame_bytes > self.config.max_flow_queued_bytes {
+            self.enqueue_rejects = self.enqueue_rejects.saturating_add(1);
+            return AdmissionDecision::RejectFrameTooLarge;
+        }
 
         if self.config.backpressure_enabled && self.pressure.state() == PressureState::Saturated {
             self.pressure
@@ -446,7 +470,7 @@ impl WorkerFairnessState {
                     self.evaluate_pressure(now, true);
                     return DispatchAction::Continue;
                 };
-                let (before_membership, after_membership, should_close_flow, enqueue_active) = {
+                let (before_membership, after_membership, action, enqueue_active) = {
                     let before_membership = Self::flow_membership(&flow.fairness);
                     let mut enqueue_active = false;
 
@@ -491,26 +515,26 @@ impl WorkerFairnessState {
                         && flow.fairness.consecutive_stalls
                             >= self.config.max_consecutive_stalls_before_close
                         && self.pressure.state() == PressureState::Saturated;
-                    (
-                        before_membership,
-                        after_membership,
-                        should_close_flow,
-                        enqueue_active,
-                    )
+                    let action = if should_close_flow {
+                        DispatchAction::CloseFlow
+                    } else if should_shed_frame {
+                        DispatchAction::ShedFrame
+                    } else {
+                        DispatchAction::Continue
+                    };
+                    (before_membership, after_membership, action, enqueue_active)
                 };
                 if enqueue_active {
                     self.enqueue_active_conn(conn_id);
                 }
                 self.apply_flow_membership_delta(before_membership, after_membership);
 
-                if should_close_flow {
+                if action == DispatchAction::CloseFlow {
                     self.remove_flow(conn_id);
-                    self.evaluate_pressure(now, true);
-                    return DispatchAction::CloseFlow;
                 }
 
                 self.evaluate_pressure(now, true);
-                DispatchAction::Continue
+                action
             }
             DispatchFeedback::ChannelClosed | DispatchFeedback::NoConn => {
                 self.remove_flow(conn_id);

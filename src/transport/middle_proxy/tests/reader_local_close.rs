@@ -342,7 +342,17 @@ async fn removal_reclaims_ring_and_streaks_including_a_rejected_route() {
         fairness.enqueue_data(id, 0, Bytes::from_static(b"data"), now),
         AdmissionDecision::Admit
     );
-    drain_fairness_scheduler(&mut fairness, &reg, &tx, &mut streaks, true, 0, &stats).await;
+    drain_fairness_scheduler(
+        &mut fairness,
+        None,
+        &reg,
+        &tx,
+        &mut streaks,
+        true,
+        0,
+        &stats,
+    )
+    .await;
     assert_eq!(streaks.get(&id), Some(&1));
     assert_eq!(fairness.runnable_flows(), 1);
     assert_eq!(fairness.snapshot().backpressured_flows, 1);

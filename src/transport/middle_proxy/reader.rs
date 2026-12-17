@@ -171,6 +171,7 @@ fn apply_fairness_metrics_delta(
 
 async fn drain_fairness_scheduler(
     fairness: &mut WorkerFairnessState,
+    deferred_data: Option<(u64, u32, Bytes)>,
     reg: &ConnRegistry,
     tx: &mpsc::Sender<WriterCommand>,
     data_route_queue_full_streak: &mut HashMap<u64, u8>,
@@ -220,12 +221,31 @@ async fn drain_fairness_scheduler(
             // full pass retrying a stalled flow. Its peer close may already be buffered.
             remaining = remaining.min(fairness.runnable_flows().saturating_sub(1));
         }
-        if action == DispatchAction::CloseFlow || should_close_on_fairshare_result(routed) {
+        // Pressure can recover before the end of this pass. Space freed by
+        // shedding a predecessor cannot be used to admit its successor.
+        let lost_prefix = action == DispatchAction::ShedFrame
+            && deferred_data.as_ref().is_some_and(|(id, ..)| *id == cid);
+        if lost_prefix
+            || action == DispatchAction::CloseFlow
+            || should_close_on_fairshare_result(routed)
+        {
             fairness.remove_flow(cid);
             data_route_queue_full_streak.remove(&cid);
             reg.unregister(cid).await;
             send_close_conn(tx, cid).await;
         }
+    }
+    // Dispatch can close the flow itself. Never recreate it, retry
+    // indefinitely or accept later DATA after an unrecoverable gap.
+    if let Some((cid, flags, data)) = deferred_data
+        && fairness.has_flow(cid)
+        && fairness.enqueue_data(cid, flags, data, Instant::now()) != AdmissionDecision::Admit
+    {
+        report_route_drop(RouteResult::QueueFullHigh, stats);
+        fairness.remove_flow(cid);
+        data_route_queue_full_streak.remove(&cid);
+        reg.unregister(cid).await;
+        send_close_conn(tx, cid).await;
     }
 }
 
@@ -359,6 +379,7 @@ pub(crate) async fn reader_loop(
             let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
             drain_fairness_scheduler(
                 &mut fairness,
+                None,
                 reg.as_ref(),
                 &tx,
                 &mut data_route_queue_full_streak,
@@ -441,6 +462,7 @@ pub(crate) async fn reader_loop(
             let pt = u32::from_le_bytes(payload[0..4].try_into().unwrap());
             let body = payload.slice(4..);
 
+            let mut deferred_data = None;
             if pt == RPC_PROXY_ANS_U32 && body.len() >= 12 {
                 let flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
                 let cid = u64::from_le_bytes(body[4..12].try_into().unwrap());
@@ -453,9 +475,13 @@ pub(crate) async fn reader_loop(
                 }
                 // A reload can disable fairshare while this flow still has a retry
                 // queued. Keep its DATA in the same FIFO until that queue drains.
-                if fairshare_enabled
-                    || (fairness.runnable_flows() > 0 && fairness.has_pending_data(cid))
-                {
+                let use_fairshare = fairshare_enabled
+                    || (fairness.runnable_flows() > 0 && fairness.has_pending_data(cid));
+                if use_fairshare && fairness.needs_flow_drain(cid, data.len()) {
+                    // Use this RPC's normal scheduler pass to make room. Only
+                    // the current decoded frame waits, without a second queue.
+                    deferred_data = Some((cid, flags, data));
+                } else if use_fairshare {
                     if !fairness.has_flow(cid) {
                         // Other RPCs in this same read may have waited for a slot.
                         // Reclaim ready removals before testing admission again.
@@ -490,18 +516,21 @@ pub(crate) async fn reader_loop(
                     }
                     let admission = fairness.enqueue_data(cid, flags, data, Instant::now());
                     if !matches!(admission, AdmissionDecision::Admit) {
-                        stats.increment_me_route_drop_queue_full();
-                        stats.increment_me_route_drop_queue_full_high();
-                        let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
-                        *streak = streak.saturating_add(1);
-                        let pressure_state = fairness.pressure_state();
-                        if should_close_on_queue_full_streak_with_policy(
-                            *streak,
-                            pressure_state,
-                            backpressure_enabled,
-                        ) || (backpressure_enabled
-                            && matches!(admission, AdmissionDecision::RejectSaturated))
-                        {
+                        report_route_drop(RouteResult::QueueFullHigh, &stats);
+                        let close = match admission {
+                            AdmissionDecision::RejectFrameTooLarge => true,
+                            AdmissionDecision::RejectSaturated if backpressure_enabled => true,
+                            _ => {
+                                let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
+                                *streak = streak.saturating_add(1);
+                                should_close_on_queue_full_streak_with_policy(
+                                    *streak,
+                                    fairness.pressure_state(),
+                                    backpressure_enabled,
+                                )
+                            }
+                        };
+                        if close {
                             fairness.remove_flow(cid);
                             data_route_queue_full_streak.remove(&cid);
                             reg.unregister(cid).await;
@@ -628,6 +657,7 @@ pub(crate) async fn reader_loop(
             let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
             drain_fairness_scheduler(
                 &mut fairness,
+                deferred_data,
                 reg.as_ref(),
                 &tx,
                 &mut data_route_queue_full_streak,
@@ -665,6 +695,10 @@ mod fairshare_reload;
 #[cfg(test)]
 #[path = "tests/reader_local_close.rs"]
 mod local_close;
+
+#[cfg(test)]
+#[path = "tests/reader_flow_capacity.rs"]
+mod flow_capacity;
 
 #[cfg(test)]
 mod tests {

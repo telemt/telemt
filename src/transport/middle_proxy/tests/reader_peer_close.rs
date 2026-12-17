@@ -8,24 +8,35 @@ use tokio_util::task::AbortOnDropHandle;
 const KEY: [u8; 32] = [1; 32];
 const IV: [u8; 16] = [2; 16];
 
-struct Peer {
+pub(super) struct Peer {
     input: DuplexStream,
-    commands: mpsc::Receiver<WriterCommand>,
+    pub(super) commands: mpsc::Receiver<WriterCommand>,
     seq: i32,
     iv: [u8; 16],
     chunk: Vec<u8>,
-    reg: Arc<ConnRegistry>,
-    stats: Arc<Stats>,
+    pub(super) reg: Arc<ConnRegistry>,
+    pub(super) stats: Arc<Stats>,
+    pub(super) fairshare: Arc<AtomicBool>,
     cancel: CancellationToken,
     reader: AbortOnDropHandle<Result<()>>,
 }
 
 impl Peer {
     fn new(backpressure: bool, wait_ms: u64, read_capacity: usize) -> Self {
+        Self::with_routes(backpressure, wait_ms, read_capacity, 1)
+    }
+
+    pub(super) fn with_routes(
+        backpressure: bool,
+        wait_ms: u64,
+        read_capacity: usize,
+        slots: usize,
+    ) -> Self {
         let (input, rd) = tokio::io::duplex(read_capacity);
         let (tx, commands) = mpsc::channel(8);
-        let reg = Arc::new(ConnRegistry::with_route_channel_capacity(1));
+        let reg = Arc::new(ConnRegistry::with_route_channel_capacity(slots));
         let stats = Arc::new(Stats::new());
+        let fairshare = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
         let reader = AbortOnDropHandle::new(tokio::spawn(reader_loop(
             rd,
@@ -43,7 +54,7 @@ impl Peer {
             Default::default(),
             Default::default(),
             Arc::new(AtomicBool::new(backpressure)),
-            Arc::new(AtomicBool::new(true)),
+            fairshare.clone(),
             Arc::new(AtomicU64::new(wait_ms)),
             cancel.clone(),
         )));
@@ -55,18 +66,19 @@ impl Peer {
             chunk: Vec::new(),
             reg,
             stats,
+            fairshare,
             cancel,
             reader,
         }
     }
 
-    fn rpc(&mut self, payload: &[u8]) {
+    pub(super) fn rpc(&mut self, payload: &[u8]) {
         self.chunk
             .extend(build_rpc_frame(self.seq, payload, RpcChecksumMode::Crc32));
         self.seq += 1;
     }
 
-    fn data(&mut self, cid: u64, number: u32) {
+    pub(super) fn data(&mut self, cid: u64, number: u32) {
         let mut payload = [0; 20];
         payload[..4].copy_from_slice(&RPC_PROXY_ANS_U32.to_le_bytes());
         payload[8..16].copy_from_slice(&cid.to_le_bytes());
@@ -74,10 +86,7 @@ impl Peer {
         self.rpc(&payload);
     }
 
-    // PONG confirms the reader has processed every preceding RPC.
-    async fn deliver(&mut self) {
-        let ping_id = self.seq as u64;
-        self.rpc(&build_control_payload(RPC_PING_U32, ping_id));
+    pub(super) async fn send_chunk(&mut self) {
         while !self.chunk.len().is_multiple_of(16) {
             self.chunk.extend(4u32.to_le_bytes());
         }
@@ -87,6 +96,13 @@ impl Peer {
         self.iv = *self.chunk.last_chunk().unwrap();
         self.input.write_all(&self.chunk).await.unwrap();
         self.chunk.clear();
+    }
+
+    // PONG confirms the reader has processed every preceding RPC.
+    pub(super) async fn deliver(&mut self) {
+        let ping_id = self.seq as u64;
+        self.rpc(&build_control_payload(RPC_PING_U32, ping_id));
+        self.send_chunk().await;
         let command = timeout(Duration::from_secs(2), self.commands.recv())
             .await
             .unwrap();
@@ -97,7 +113,7 @@ impl Peer {
         );
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.cancel.cancel();
         self.reader.await.unwrap().unwrap();
     }
