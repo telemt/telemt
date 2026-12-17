@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, mpsc};
@@ -227,6 +229,28 @@ async fn drain_fairness_scheduler(
     }
 }
 
+async fn handle_removed_route(
+    cid: u64,
+    fairness: &mut WorkerFairnessState,
+    streaks: &mut HashMap<u64, u8>,
+    tx: &mpsc::Sender<WriterCommand>,
+    stats: &Stats,
+) {
+    streaks.remove(&cid);
+    // A detached peer close owns the FIFO until its drain task finishes.
+    if !fairness.is_draining(cid) {
+        let pending = fairness.has_pending_data(cid);
+        fairness.remove_flow(cid);
+        if pending {
+            // Preserve the single failed dispatch and close a retry would produce.
+            report_route_drop(RouteResult::NoConn, stats);
+            send_close_conn(tx, cid).await;
+        }
+    }
+    // FuturesUnordered can return an entire disconnect burst without yielding.
+    tokio::task::consume_budget().await;
+}
+
 async fn handle_peer_close(
     cid: u64,
     reg: &ConnRegistry,
@@ -283,6 +307,7 @@ pub(crate) async fn reader_loop(
     let mut raw = enc_leftover;
     let mut expected_seq: i32 = 0;
     let mut data_route_queue_full_streak = HashMap::<u64, u8>::new();
+    let mut route_removals = FuturesUnordered::new();
     let mut peer_close_drains = JoinSet::new();
     let mut tmp = [0u8; 65_536];
     let mut fairness = WorkerFairnessState::new(
@@ -316,6 +341,11 @@ pub(crate) async fn reader_loop(
                 let (cid, result) = joined.map_err(|_| ProxyError::Proxy("ME peer close task failed".into()))?;
                 report_route_drop(result, stats.as_ref());
                 fairness.remove_flow(cid);
+                apply_fairness_metrics_delta(stats.as_ref(), &mut fairness_snapshot, fairness.snapshot());
+                continue;
+            }
+            Some(cid) = route_removals.next(), if !route_removals.is_empty() => {
+                handle_removed_route(cid, &mut fairness, &mut data_route_queue_full_streak, &tx, &stats).await;
                 apply_fairness_metrics_delta(stats.as_ref(), &mut fairness_snapshot, fairness.snapshot());
                 continue;
             }
@@ -426,6 +456,38 @@ pub(crate) async fn reader_loop(
                 if fairshare_enabled
                     || (fairness.runnable_flows() > 0 && fairness.has_pending_data(cid))
                 {
+                    if !fairness.has_flow(cid) {
+                        // Other RPCs in this same read may have waited for a slot.
+                        // Reclaim ready removals before testing admission again.
+                        while let Some(Some(retired)) = route_removals.next().now_or_never() {
+                            handle_removed_route(
+                                retired,
+                                &mut fairness,
+                                &mut data_route_queue_full_streak,
+                                &tx,
+                                &stats,
+                            )
+                            .await;
+                        }
+                        // Rejected routes can have a streak but no flow yet.
+                        if !data_route_queue_full_streak.contains_key(&cid) {
+                            let Some(removed) = reg.route_removal(cid) else {
+                                report_route_drop(RouteResult::NoConn, stats.as_ref());
+                                reg.unregister(cid).await;
+                                send_close_conn(&tx, cid).await;
+                                apply_fairness_metrics_delta(
+                                    &stats,
+                                    &mut fairness_snapshot,
+                                    fairness.snapshot(),
+                                );
+                                continue;
+                            };
+                            route_removals.push(async move {
+                                removed.cancelled().await;
+                                cid
+                            });
+                        }
+                    }
                     let admission = fairness.enqueue_data(cid, flags, data, Instant::now());
                     if !matches!(admission, AdmissionDecision::Admit) {
                         stats.increment_me_route_drop_queue_full();
@@ -451,7 +513,10 @@ pub(crate) async fn reader_loop(
                     let routed =
                         route_data_with_retry(reg.as_ref(), cid, flags, data, route_wait_ms).await;
                     if matches!(routed, RouteResult::Routed) {
-                        data_route_queue_full_streak.remove(&cid);
+                        // Keep the subscription marker across a live fairshare toggle.
+                        if let Some(streak) = data_route_queue_full_streak.get_mut(&cid) {
+                            *streak = 0;
+                        }
                         continue;
                     }
                     // Ordinary routing retains no frame for a later retry. Once delivery
@@ -596,6 +661,10 @@ mod head_of_line;
 #[cfg(test)]
 #[path = "tests/reader_fairshare_reload.rs"]
 mod fairshare_reload;
+
+#[cfg(test)]
+#[path = "tests/reader_local_close.rs"]
+mod local_close;
 
 #[cfg(test)]
 mod tests {

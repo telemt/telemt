@@ -196,7 +196,7 @@ impl WorkerFairnessState {
             return AdmissionDecision::RejectWorkerCap;
         }
 
-        if !self.flows.contains_key(&conn_id) && self.flows.len() >= self.config.max_active_flows {
+        if self.flows.len() >= self.config.max_active_flows && !self.has_flow(conn_id) {
             self.pressure
                 .note_admission_reject(now, &self.config.pressure);
             self.enqueue_rejects = self.enqueue_rejects.saturating_add(1);
@@ -522,6 +522,10 @@ impl WorkerFairnessState {
 
     pub(crate) fn runnable_flows(&self) -> usize {
         self.active_ring.len()
+    }
+
+    pub(crate) fn has_flow(&self, conn_id: u64) -> bool {
+        self.flows.contains_key(&conn_id)
     }
 
     pub(crate) fn has_pending_data(&self, conn_id: u64) -> bool {

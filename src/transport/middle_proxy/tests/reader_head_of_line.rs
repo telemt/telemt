@@ -45,7 +45,7 @@ impl AsyncRead for &Input {
 impl Input {
     pub(super) async fn pass(
         &self,
-        mut reader: Pin<&mut impl Future<Output = Result<()>>>,
+        mut reader: Pin<&mut (impl Future<Output = Result<()>> + ?Sized)>,
         frame: &[u8],
         mut observe: impl FnMut(),
     ) -> Duration {

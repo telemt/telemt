@@ -167,7 +167,7 @@ impl ConnRegistry {
 
     #[allow(dead_code)]
     pub async fn route(&self, id: u64, resp: MeResponse) -> RouteResult {
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
+        let tx = self.routing.map.get(&id).map(|entry| entry.tx.clone());
 
         let Some(tx) = tx else {
             return RouteResult::NoConn;
@@ -228,7 +228,7 @@ impl ConnRegistry {
     }
 
     pub async fn route_nowait(&self, id: u64, resp: MeResponse) -> RouteResult {
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
+        let tx = self.routing.map.get(&id).map(|entry| entry.tx.clone());
 
         let Some(tx) = tx else {
             return RouteResult::NoConn;
@@ -255,7 +255,7 @@ impl ConnRegistry {
             return self.route_nowait(id, resp).await;
         }
 
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
+        let tx = self.routing.map.get(&id).map(|entry| entry.tx.clone());
 
         let Some(tx) = tx else {
             return RouteResult::NoConn;

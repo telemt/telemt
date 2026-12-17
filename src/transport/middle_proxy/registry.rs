@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::MeResponse;
 use super::codec::WriterCommand;
@@ -68,8 +69,13 @@ pub(super) struct WriterActivitySnapshot {
 }
 
 struct RoutingTable {
-    map: DashMap<u64, mpsc::Sender<MeResponse>>,
+    map: DashMap<u64, ResponseRoute>,
     byte_budget: DashMap<u64, Arc<Semaphore>>,
+}
+
+struct ResponseRoute {
+    tx: mpsc::Sender<MeResponse>,
+    removed: Option<CancellationToken>,
 }
 
 /// The original response queue and budget after a peer close stops new routing.
@@ -358,7 +364,9 @@ impl ConnRegistry {
     fn register_route(&self) -> (u64, mpsc::Receiver<MeResponse>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.route_channel_capacity);
-        self.routing.map.insert(id, tx);
+        self.routing
+            .map
+            .insert(id, ResponseRoute { tx, removed: None });
         self.routing.byte_budget.insert(
             id,
             Arc::new(Semaphore::new(self.route_byte_permits_per_conn)),
@@ -366,12 +374,28 @@ impl ConnRegistry {
         (id, rx)
     }
 
+    /// Subscribe under the same shard lock as removal, including for a reader
+    /// that received DATA before the connection moved to a different writer.
+    pub(super) fn route_removal(&self, id: u64) -> Option<CancellationToken> {
+        let mut route = self.routing.map.get_mut(&id)?;
+        Some(
+            route
+                .removed
+                .get_or_insert_with(CancellationToken::new)
+                .clone(),
+        )
+    }
+
     fn remove_route_now(&self, id: u64) -> Option<DetachedRoute> {
-        let tx = self.routing.map.remove(&id);
+        let route = self.routing.map.remove(&id);
         let byte_budget = self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);
+        let (_, route) = route?;
+        if let Some(removed) = route.removed {
+            removed.cancel();
+        }
         Some(DetachedRoute {
-            tx: tx?.1,
+            tx: route.tx,
             byte_budget: byte_budget?.1,
         })
     }
