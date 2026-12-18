@@ -254,8 +254,12 @@ impl MePoolLifecycle {
         self.producer_tasks.close();
         let producers_stopped = Self::wait_until(deadline, self.producer_tasks.wait()).await;
 
-        let close_signals_sent = if tokio::time::Instant::now() < deadline {
-            tokio::time::timeout_at(deadline, pool.shutdown_send_close_conn_all())
+        // Reserve half the remaining time for writer teardown and the lease
+        // cleanup worker, even if the registry is contended during the sweep.
+        let now = tokio::time::Instant::now();
+        let sweep_deadline = now + deadline.saturating_duration_since(now) / 2;
+        let close_sweep_completed = if now < sweep_deadline {
+            tokio::time::timeout_at(sweep_deadline, pool.shutdown_send_close_conn_all())
                 .await
                 .is_ok()
         } else {
@@ -275,7 +279,7 @@ impl MePoolLifecycle {
 
         registrations_stopped
             && producers_stopped
-            && close_signals_sent
+            && close_sweep_completed
             && writers_stopped
             && cleanup_stopped
     }
@@ -362,3 +366,6 @@ mod tests {
 // Cleanup reservations must remain cancellation-safe under capacity pressure.
 #[cfg(test)]
 mod connection_tests;
+
+#[cfg(test)]
+mod shutdown_tests;
