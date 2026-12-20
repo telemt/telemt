@@ -40,6 +40,9 @@ use overlap::WriterTransport;
 #[cfg(test)]
 mod recovery_tests;
 
+#[cfg(test)]
+mod floor_measurement;
+
 struct PreparedWriter<'a> {
     writer: MeWriter,
     tx: mpsc::Sender<WriterCommand>,

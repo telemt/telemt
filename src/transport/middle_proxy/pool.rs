@@ -505,6 +505,9 @@ pub struct MePool {
     pub(super) proxy_secret: Arc<RwLock<SecretSnapshot>>,
     pub(super) default_dc: AtomicI32,
     pub(super) next_writer_id: AtomicU64,
+    /// Opt-in, per-pool command receiver gate for the network-free floor measurement.
+    #[cfg(test)]
+    pub(super) floor_test_reader_gate: Option<CancellationToken>,
     pub(super) writer_connect_active_reserved: Arc<AtomicUsize>,
     pub(super) writer_connect_warm_reserved: Arc<AtomicUsize>,
     /// Physical replacement overlap: preparation plus victims awaiting transport destruction.
