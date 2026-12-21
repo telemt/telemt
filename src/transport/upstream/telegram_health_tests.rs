@@ -78,7 +78,11 @@ async fn recv_socks_connect(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     peer.read_exact(&mut hello).await.unwrap();
     assert_eq!(hello, [5, 1, 0]);
     peer.write_all(&[5, 0]).await.unwrap();
+    let target = read_socks5_connect_request(&mut peer).await;
+    (peer, target)
+}
 
+async fn read_socks5_connect_request(peer: &mut TcpStream) -> SocketAddr {
     let mut command = [0; 4];
     peer.read_exact(&mut command).await.unwrap();
     assert_eq!(&command[..3], &[5, 1, 0]);
@@ -96,7 +100,7 @@ async fn recv_socks_connect(listener: &TcpListener) -> (TcpStream, SocketAddr) {
         atyp => panic!("unexpected SOCKS5 address type {atyp}"),
     };
     let port = peer.read_u16().await.unwrap();
-    (peer, SocketAddr::new(ip, port))
+    SocketAddr::new(ip, port)
 }
 
 async fn read_probe(peer: &mut TcpStream) -> [u8; 48] {
@@ -301,6 +305,117 @@ async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() 
     assert_eq!(item.fails, 2);
     assert!(item.effective_latency_ms.is_some());
     assert_eq!(manager.select_upstream(Some(203), None).await, None);
+}
+
+#[tokio::test]
+async fn scoped_socks5_uses_legacy_health_and_recovers_with_client_credentials() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    for mode in [UpstreamDcProbeMode::Observe, UpstreamDcProbeMode::Telegram] {
+        let manager = manager(
+            vec![socks_upstream(&listener, 1, "premium")],
+            &policy(mode, 1, 2),
+        );
+        let serve_background = async {
+            let (mut peer, target) = recv_socks_connect(&listener).await;
+            assert_eq!(target, loopback(203));
+            // Exceed the configured probe timeout while remaining inside the CONNECT timeout.
+            sleep(Duration::from_millis(20)).await;
+            peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(TEST_TIMEOUT, async {
+            let groups = [group(203)];
+            let mut rotation = EndpointRotation::new();
+            tokio::join!(
+                manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+                serve_background,
+            );
+        })
+        .await
+        .unwrap();
+        let item = first_upstream(&manager);
+        assert!(item.healthy);
+        assert!(item.telegram_probe.is_none());
+        assert!(item.dc[1].latency_ema_ms.is_some());
+
+        for _ in 0..2 {
+            cycle(&manager, &listener, &[group(2)], &[Reply::Refuse]).await;
+        }
+        let item = first_upstream(&manager);
+        assert!(!item.healthy);
+        assert_eq!(item.fails, 2);
+        assert!(item.telegram_probe.is_none());
+
+        let serve_client = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 4];
+            peer.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 2, 0, 2]);
+            peer.write_all(&[5, 2]).await.unwrap();
+
+            let mut auth = [0; 17];
+            peer.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"\x01\x07premium\x07premium");
+            peer.write_all(&[1, 0]).await.unwrap();
+
+            assert_eq!(read_socks5_connect_request(&mut peer).await, loopback(2));
+            peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        timeout(TEST_TIMEOUT, async {
+            let client = async {
+                let _stream = manager
+                    .connect(loopback(2), Some(2), Some("premium"))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(client, serve_client);
+        })
+        .await
+        .unwrap();
+        let item = first_upstream(&manager);
+        assert!(item.healthy);
+        assert_eq!(item.fails, 0);
+        assert!(item.telegram_probe.is_none());
+    }
+}
+
+#[tokio::test]
+async fn scoped_socks4_health_check_sends_only_connect() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let scoped = UpstreamConfig {
+        upstream_type: UpstreamType::Socks4 {
+            address: listener.local_addr().unwrap().to_string(),
+            interface: None,
+            user_id: None,
+        },
+        ..socks_upstream(&listener, 1, "premium")
+    };
+    let manager = manager(
+        vec![scoped],
+        &policy(UpstreamDcProbeMode::Telegram, 1000, 1),
+    );
+    timeout(TEST_TIMEOUT, async {
+        let groups = [group(2)];
+        let mut rotation = EndpointRotation::new();
+        let serve_background = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0; 9];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, [4, 1, 0, 2, 127, 0, 0, 1, 0]);
+            peer.write_all(&[0, 90, 0, 0, 127, 0, 0, 1]).await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::join!(
+            manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+            serve_background,
+        );
+    })
+    .await
+    .unwrap();
+    let item = first_upstream(&manager);
+    assert!(item.healthy);
+    assert!(item.telegram_probe.is_none());
 }
 
 #[tokio::test]

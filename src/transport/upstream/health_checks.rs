@@ -87,6 +87,17 @@ impl UpstreamManager {
         }
     }
 
+    fn health_probe_policy(&self, config: &UpstreamConfig) -> Option<&DcProbePolicy> {
+        // Scoped SOCKS clients select credentials that background checks do not have.
+        self.dc_probe.as_ref().filter(|_| {
+            Self::is_unscoped_upstream(config)
+                || !matches!(
+                    &config.upstream_type,
+                    UpstreamType::Socks4 { .. } | UpstreamType::Socks5 { .. }
+                )
+        })
+    }
+
     async fn check_health_cycle(
         &self,
         groups: &[HealthCheckGroup],
@@ -99,10 +110,6 @@ impl UpstreamManager {
         if required_healthy_groups == 0 {
             return;
         }
-        let require_response = self
-            .dc_probe
-            .as_ref()
-            .is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram);
         let target_upstreams: Vec<usize> = {
             let guard = self.upstreams.read().await;
             let has_unscoped = guard
@@ -127,16 +134,17 @@ impl UpstreamManager {
             let (upstream_ipv4_enabled, upstream_ipv6_enabled) =
                 Self::resolve_probe_dc_families(&config, ipv4_enabled, ipv6_enabled);
             let upstream_prefer_ipv6 = config.prefer_ipv6(prefer_ipv6);
+            let probe_policy = self.health_probe_policy(&config);
+            let require_response =
+                probe_policy.is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram);
 
             let mut connected_groups = 0usize;
             let mut responding_groups = 0usize;
             let mut response_ms_sum = 0.0;
             let mut latency_updates = Vec::new();
             // The group builder orders entries by DC ID, which also orders this snapshot.
-            let mut results = self
-                .dc_probe
-                .as_ref()
-                .map(|policy| (policy.mode, Vec::with_capacity(groups.len())));
+            let mut results =
+                probe_policy.map(|policy| (policy.mode, Vec::with_capacity(groups.len())));
 
             for group in groups {
                 let mut best: Option<UpstreamApiTelegramDcSnapshot> = None;
@@ -172,6 +180,7 @@ impl UpstreamManager {
                                 &config,
                                 &bind_rr,
                                 filtered_endpoints[idx],
+                                probe_policy,
                             )
                             .await;
                         let group_ok = if require_response {
@@ -197,7 +206,12 @@ impl UpstreamManager {
                 if let Some(attempt) = best {
                     if let Some(connect_ms) = attempt.connect_ms {
                         connected_groups += 1;
-                        if let Some(dc_idx) = self.connect_latency_index(group.dc_idx) {
+                        let dc_idx = if require_response {
+                            self.connect_latency_index(group.dc_idx)
+                        } else {
+                            UpstreamState::dc_array_idx(group.dc_idx)
+                        };
+                        if let Some(dc_idx) = dc_idx {
                             latency_updates.push((dc_idx, connect_ms));
                         }
                     }
@@ -298,8 +312,9 @@ impl UpstreamManager {
         config: &UpstreamConfig,
         bind_rr: &Arc<AtomicUsize>,
         endpoint: SocketAddr,
+        probe_policy: Option<&DcProbePolicy>,
     ) -> UpstreamApiTelegramDcSnapshot {
-        let budget = self.dc_probe.as_ref().map_or(
+        let budget = probe_policy.map_or(
             Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
             |policy| policy.timeout,
         );
@@ -320,7 +335,7 @@ impl UpstreamManager {
             Ok(Ok((mut stream, _))) => {
                 result.connect_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                 result.status = TelegramProbeStatus::Ok;
-                if self.dc_probe.is_some() {
+                if probe_policy.is_some() {
                     result.status = match timeout_at(deadline, telegram_probe::probe(&mut stream))
                         .await
                     {
@@ -340,7 +355,7 @@ impl UpstreamManager {
                 }
             }
             Ok(Err(error)) => {
-                if self.dc_probe.is_none() {
+                if probe_policy.is_none() {
                     debug!(
                         upstream,
                         dc,
@@ -355,7 +370,7 @@ impl UpstreamManager {
                 }
             }
             Err(_) => {
-                if self.dc_probe.is_none() {
+                if probe_policy.is_none() {
                     debug!(
                         upstream,
                         dc,

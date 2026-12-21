@@ -1230,7 +1230,9 @@ With no pending generation, `pending_map_current` is `null`. When it is `false`,
 `/v1/runtime/upstream-quality`) report `telegram_probe` after the first completed
 `observe` or `telegram` cycle for a checked upstream. The field is omitted in
 `connect` mode, before the first completed cycle, and for scoped upstreams
-that the health checker skips.
+that the health checker skips. SOCKS4 and SOCKS5 upstreams with `scopes` set
+also omit this field. If included in a background cycle, they use the existing
+CONNECT check.
 
 The MTProto checks use dedicated background connections in Direct-DC mode
 (`general.use_middle_proxy = false`). Each upstream publishes its checked DCs
