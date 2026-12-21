@@ -72,6 +72,18 @@ impl DcProbePolicy {
         (dc == absolute || !self.dc_overrides.contains_key(&absolute)).then_some(absolute)
     }
 
+    pub(super) fn target_families(&self, state: &UpstreamState, dc: i16) -> (bool, bool) {
+        let (ipv4, ipv6) = if let Some(window) = state.telegram_health() {
+            (window.ipv4_enabled, window.ipv6_enabled)
+        } else if let Some(&(ipv4, ipv6)) = self.runtime_dc_families.get() {
+            UpstreamManager::resolve_probe_dc_families(&state.config, ipv4, ipv6)
+        } else {
+            UpstreamManager::resolve_runtime_dc_families(&state.config, state.dc_preference(dc))
+        };
+        let ipv6 = ipv6 && !matches!(&state.config.upstream_type, UpstreamType::Socks4 { .. });
+        (ipv4, ipv6)
+    }
+
     fn contains_endpoint(&self, dc: i16, endpoint: SocketAddr) -> bool {
         if let Some(addresses) = self.dc_overrides.get(&dc) {
             return addresses.binary_search(&endpoint).is_ok();
@@ -96,6 +108,15 @@ impl UpstreamManager {
             .filter(|policy| policy.mode == UpstreamDcProbeMode::Telegram)
     }
 
+    pub(super) fn telegram_policy_for_upstream(
+        &self,
+        state: &UpstreamState,
+    ) -> Option<&DcProbePolicy> {
+        self.telegram_policy().filter(|_| {
+            state.telegram_health().is_some() || Self::is_unscoped_upstream(&state.config)
+        })
+    }
+
     pub(super) fn resolve_selected_dc_target(
         &self,
         target: SocketAddr,
@@ -105,22 +126,13 @@ impl UpstreamManager {
         let Some(dc) = dc_idx else {
             return Ok(target);
         };
-        let preference = UpstreamState::dc_array_idx(dc)
-            .map_or(IpPreference::Unknown, |idx| state.dc_ip_pref[idx]);
-
-        let window = state.telegram_health();
-        let Some(policy) = self
-            .telegram_policy()
-            .filter(|_| window.is_some() || Self::is_unscoped_upstream(&state.config))
-        else {
+        let preference = state.dc_preference(dc);
+        let Some(policy) = self.telegram_policy_for_upstream(state) else {
             return Self::resolve_runtime_dc_target(target, Some(dc), &state.config, preference);
         };
 
-        let (ipv4, ipv6) = window.map_or_else(
-            || Self::resolve_runtime_dc_families(&state.config, preference),
-            |window| (window.ipv4_enabled, window.ipv6_enabled),
-        );
-        let ipv6 = ipv6 && !matches!(&state.config.upstream_type, UpstreamType::Socks4 { .. });
+        let window = state.telegram_health();
+        let (ipv4, ipv6) = policy.target_families(state, dc);
         let family_allowed = |endpoint: &SocketAddr| if endpoint.is_ipv4() { ipv4 } else { ipv6 };
 
         if policy.contains_endpoint(dc, target) {

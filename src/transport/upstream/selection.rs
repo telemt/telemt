@@ -70,6 +70,22 @@ impl UpstreamManager {
             return Some(filtered_upstreams[rand::rng().random_range(0..filtered_upstreams.len())]);
         }
 
+        if let Some(dc) = telegram_dc.filter(|&dc| dc > 0 && healthy.len() > 1)
+            && let Some(addresses) = self.telegram_policy().and_then(|p| p.dc_overrides.get(&dc))
+        {
+            let has_ipv4 = addresses.iter().any(SocketAddr::is_ipv4);
+            let has_ipv6 = addresses.iter().any(SocketAddr::is_ipv6);
+            let permitted = |&i: &usize| {
+                let state = &upstreams[i];
+                let policy = self.telegram_policy_for_upstream(state)?;
+                let (ipv4, ipv6) = policy.target_families(state, dc);
+                Some((ipv4 && has_ipv4) || (ipv6 && has_ipv6))
+            };
+            if healthy.iter().any(|i| permitted(i) == Some(true)) {
+                healthy.retain(|i| permitted(i) != Some(false));
+            }
+        }
+
         if let Some(dc) = response_dc.filter(|_| healthy.len() > 1) {
             let confirmed = |&i: &usize| {
                 upstreams[i]

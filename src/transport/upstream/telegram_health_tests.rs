@@ -473,6 +473,67 @@ async fn telegram_overrides_replace_builtins_and_preserve_the_signed_client_targ
 }
 
 #[tokio::test]
+async fn telegram_client_override_obeys_runtime_families_before_first_window() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let target: SocketAddr = "[::1]:10203".parse().unwrap();
+    let overrides = HashMap::from([("203".to_string(), vec![target.to_string()])]);
+    let general = policy(UpstreamDcProbeMode::Telegram, 1000, 2);
+    for (upstream_ipv6, runtime_ipv6, allowed) in [
+        (None, false, false),
+        (Some(true), false, true),
+        (Some(false), true, false),
+    ] {
+        let mut upstream = socks_upstream(&listener, 1, "");
+        upstream.ipv6 = upstream_ipv6;
+        let manager = manager_with_overrides(vec![upstream], &general, &overrides);
+        manager.set_telegram_dc_families(true, runtime_ipv6);
+
+        if allowed {
+            assert_eq!(
+                client_destination(&manager, &listener, target, 203).await,
+                target
+            );
+        } else {
+            let result = timeout(TEST_TIMEOUT, manager.connect(target, Some(203), None))
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                Err(ProxyError::Config(message)) if message.contains("family policy")
+            ));
+            assert!(
+                timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(first_upstream(&manager).telegram_probe.is_none());
+    }
+}
+
+#[tokio::test]
+async fn telegram_selection_prioritizes_eligible_override_families_before_weight() {
+    let ipv4_listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let ipv6_listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let target: SocketAddr = "[::1]:10203".parse().unwrap();
+    let overrides = HashMap::from([("203".to_string(), vec![target.to_string()])]);
+    let general = policy(UpstreamDcProbeMode::Telegram, 1000, 2);
+
+    let mut ipv4 = socks_upstream(&ipv4_listener, 1, "");
+    ipv4.ipv6 = Some(false);
+    let mut ipv6 = socks_upstream(&ipv6_listener, 0, "");
+    ipv6.ipv4 = Some(false);
+    let manager = manager_with_overrides(vec![ipv4, ipv6], &general, &overrides);
+    manager.set_telegram_dc_families(true, true);
+
+    assert_eq!(manager.select_upstream(None, None).await, Some(0));
+    assert_eq!(
+        client_destination(&manager, &ipv6_listener, target, 203).await,
+        target
+    );
+}
+
+#[tokio::test]
 async fn telegram_overrides_with_unavailable_families_publish_failed_checks() {
     let listener = TcpListener::bind(loopback(0)).await.unwrap();
     let mut overrides: HashMap<_, _> = (1..=NUM_DCS)

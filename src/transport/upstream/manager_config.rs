@@ -61,6 +61,7 @@ impl UpstreamManager {
                 interval: Duration::from_secs(general.upstream_dc_probe_interval_secs),
                 timeout: Duration::from_millis(general.upstream_dc_probe_timeout_ms),
                 cancel: CancellationToken::new(),
+                runtime_dc_families: Arc::new(OnceLock::new()),
                 dc_overrides: Arc::new(
                     if general.upstream_dc_probe == UpstreamDcProbeMode::Telegram {
                         DcProbePolicy::parse_dc_overrides(dc_overrides)
@@ -70,6 +71,12 @@ impl UpstreamManager {
                 ),
             });
         self
+    }
+
+    pub(crate) fn set_telegram_dc_families(&self, ipv4: bool, ipv6: bool) {
+        if let Some(policy) = self.telegram_policy() {
+            let _ = policy.runtime_dc_families.set((ipv4, ipv6));
+        }
     }
 
     pub(crate) fn uses_mtproto_health_checks(&self) -> bool {

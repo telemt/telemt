@@ -8,8 +8,8 @@ use rand::RngExt;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -177,6 +177,10 @@ impl UpstreamState {
             // Unknown DC → default cluster (DC 2, index 1)
             Some(1)
         }
+    }
+
+    fn dc_preference(&self, dc: i16) -> IpPreference {
+        Self::dc_array_idx(dc).map_or(IpPreference::Unknown, |idx| self.dc_ip_pref[idx])
     }
 
     fn telegram_health(&self) -> Option<&TelegramProbeWindow> {
@@ -417,6 +421,7 @@ struct DcProbePolicy {
     timeout: Duration,
     cancel: CancellationToken,
     dc_overrides: Arc<HashMap<i16, Vec<SocketAddr>>>,
+    runtime_dc_families: Arc<OnceLock<(bool, bool)>>,
 }
 
 // ============= Upstream Manager =============

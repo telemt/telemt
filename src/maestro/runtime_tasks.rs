@@ -111,6 +111,7 @@ pub(crate) async fn spawn_runtime_tasks(
     task_scope: RuntimeTaskScope,
     config_watcher_activation: Option<watch::Receiver<bool>>,
 ) -> RuntimeWatches {
+    upstream_manager.set_telegram_dc_families(decision_ipv4_dc, decision_ipv6_dc);
     let um_clone = upstream_manager.clone();
     let dc_overrides_for_health = config.dc_overrides.clone();
     let health_activation = config_watcher_activation
