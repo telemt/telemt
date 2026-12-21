@@ -616,7 +616,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     ```
 ## me_route_channel_capacity
   - **Einschränkungen / Validierung**: Muss innerhalb von `1..=8192` liegen.
-  - **Beschreibung**: Kapazität des ME-Antwortroutenkanals pro Verbindung.
+  - **Beschreibung**: Anzahl der Plätze für ME-Antworten pro Verbindung. Für jede [Fairshare](#me_route_fairshare_enabled)-Warteschlange gilt außerdem ein DATA-Limit von 2 KiB pro Platz, mindestens 64 KiB und höchstens 2 MiB. Überschreiten die Nutzdaten eines einzelnen Frames diese Grenze, schließt der Reader die betroffene Verbindung. Belegen frühere Frames den benötigten Platz, erhält der Scheduler einen Durchlauf, um ihn freizugeben. Kann der neue Frame danach nicht eingereiht werden oder wurde sein Vorgänger verworfen, schließt der Reader die Verbindung. Auch bei einem empfangsbereiten Client kann das Budget für den ersten Frame noch nicht ausreichen. Bei 768 Plätzen ist dies möglich, wenn auf 1,5 MiB unmittelbar weitere 4 Byte folgen.
   - **Beispiel**:
 
     ```toml
@@ -643,7 +643,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     ```
 ## me_reader_route_data_wait_ms
   - **Einschränkungen / Validierung**: `0..=20` (Millisekunden).
-  - **Beschreibung**: Legt die Wartezeit des ME-Readers für DATA mit und ohne Fairshare fest. Pro Durchlauf gibt es bis zu drei Versuche. Bei jedem Versuch gilt die Wartezeit getrennt für das Bytebudget und anschließend für einen Platz in der Warteschlange der Verbindung. Beim Standardwert von `2` ms dauern drei volle Wartezeiten allein für einen Platz 6 ms. Bei `0` entfällt das Warten in beiden Schritten. Zwischen den Versuchen gibt der Reader die Ausführung ab. Ist Fairshare deaktiviert, schließt Telemt nach drei Fehlversuchen nur die betroffene Sitzung, auch bei deaktivierter Backpressure. ACKs warten nie und können bei voller Warteschlange verworfen werden, ohne die Sitzung zu schließen.
+  - **Beschreibung**: Legt die Wartezeit des ME-Readers für DATA mit und ohne Fairshare fest. Pro Durchlauf gibt es bis zu drei Versuche. Bei jedem Versuch gilt die Wartezeit getrennt für das Bytebudget und anschließend für einen Platz in der Warteschlange der Verbindung. Beim Standardwert von `2` ms dauern drei volle Wartezeiten allein für einen Platz 6 ms. Bei `0` entfällt das Warten in beiden Schritten. Zwischen den Versuchen gibt der Reader die Ausführung ab. Ist Fairshare deaktiviert und die Fairshare-Warteschlange leer, schließt Telemt nach drei Fehlversuchen nur die betroffene Sitzung, auch bei deaktivierter Backpressure. ACKs warten nie und können bei voller Warteschlange verworfen werden, ohne die Sitzung zu schließen.
   - **Beispiel**:
 
     ```toml
@@ -1160,7 +1160,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
     ```
 ## me_route_fairshare_enabled
   - **Einschränkungen / Validierung**: `bool`.
-  - **Beschreibung**: Aktiviert Fairshare-Scheduling in jedem ME-Reader. Für jede Folge von Versuchen gilt [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). Ein blockierter Frame kann für einen späteren Durchlauf in der Warteschlange bleiben. Ohne eingehenden Datenverkehr verwendet der Timer für den nächsten Versuch denselben Wert, mindestens jedoch 1 ms. Wenn die ME-Gegenstelle eine Verbindung schließt, hat Telemt insgesamt bis zu 250 ms Zeit, die ausstehenden DATA-Frames in der richtigen Reihenfolge und anschließend die Abschlussmeldung einzureihen. Bleibt die Warteschlange blockiert, meldet das Relay einen Verbindungsverlust. Andere Verbindungen können währenddessen weiterarbeiten.
+  - **Beschreibung**: Aktiviert Fairshare-Scheduling in jedem ME-Reader. Für jede Folge von Versuchen gilt [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). Ein blockierter Frame kann für einen späteren Durchlauf in der Warteschlange bleiben. Ohne eingehenden Datenverkehr verwendet der Timer für den nächsten Versuch denselben Wert, mindestens jedoch 1 ms. Wird Fairshare beim Neuladen deaktiviert, nutzt jede Verbindung mit ausstehenden DATA-Frames ihre Warteschlange weiter, bis diese leer ist. Für alle anderen Verbindungen gilt die normale Weiterleitung. Wenn die ME-Gegenstelle eine Verbindung schließt, hat Telemt insgesamt bis zu 250 ms Zeit, die ausstehenden DATA-Frames in der richtigen Reihenfolge und anschließend die Abschlussmeldung einzureihen. Bleibt die Warteschlange blockiert, meldet das Relay einen Verbindungsverlust. Andere Verbindungen können währenddessen weiterarbeiten.
   - **Beispiel**:
 
     ```toml

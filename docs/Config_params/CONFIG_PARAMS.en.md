@@ -616,7 +616,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_route_channel_capacity
   - **Constraints / validation**: Must be within `1..=8192`.
-  - **Description**: Capacity of per-connection ME response route channel.
+  - **Description**: Number of ME response slots per connection. Each [fairshare](#me_route_fairshare_enabled) queue also has a DATA budget of 2 KiB per slot, clamped to 64 KiB–2 MiB. A single payload over this limit closes that connection. If the payload fits only after older DATA drains, the scheduler gets one pass to make room. The connection closes if admission still fails or the scheduler discards a preceding frame. Even a healthy receiver can hit this limit when a burst arrives before the scheduler grants enough bytes to dispatch the first frame. At 768 slots this can happen with 1.5 MiB followed immediately by 4 bytes.
   - **Example**:
 
     ```toml
@@ -643,7 +643,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_reader_route_data_wait_ms
   - **Constraints / validation**: `0..=20` (milliseconds).
-  - **Description**: Sets the ME reader's DATA wait with or without fairshare. Each dispatch can make up to three attempts, yielding between them. Each attempt gets this wait twice, first for byte permits and then for a slot in the connection's queue. At the default `2` ms, three slot timeouts alone add up to 6 ms. `0` skips both waits. With fairshare off, three failed attempts close only the affected session, even with backpressure off. ACKs never wait and can be dropped on a full queue without closing the session.
+  - **Description**: Sets the ME reader's DATA wait with or without fairshare. Each dispatch can make up to three attempts, yielding between them. Each attempt gets this wait twice, first for byte permits and then for a slot in the connection's queue. At the default `2` ms, three slot timeouts alone add up to 6 ms. `0` skips both waits. With fairshare off and no pending DATA in its queue, three failed attempts close only the affected session, even with backpressure off. ACKs never wait and can be dropped on a full queue without closing the session.
   - **Example**:
 
     ```toml
@@ -1160,7 +1160,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_fairshare_enabled
   - **Constraints / validation**: `bool`.
-  - **Description**: Enables fairshare scheduling in each ME reader. Each dispatch uses [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). A blocked frame can stay queued for another pass. With no incoming traffic the retry timer uses the same value with a minimum of 1 ms. When the ME peer closes a flow, Telemt allows up to 250 ms in total to enqueue pending DATA in order and then the close notification. If the queue stays blocked, the relay reports a lost connection. Other flows can continue during this wait.
+  - **Description**: Enables fairshare scheduling in each ME reader. Each dispatch uses [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). A blocked frame can stay queued for another pass. With no incoming traffic the retry timer uses the same value with a minimum of 1 ms. When a reload disables fairshare, each flow with pending DATA keeps using its queue until it drains. Other flows use ordinary routing. When the ME peer closes a flow, Telemt allows up to 250 ms in total to enqueue pending DATA in order and then the close notification. If the queue stays blocked, the relay reports a lost connection. Other flows can continue during this wait.
   - **Example**:
 
     ```toml
