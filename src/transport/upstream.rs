@@ -103,6 +103,8 @@ struct TelegramProbeWindow {
     ipv6_enabled: bool,
     mean_response_ms: Option<f64>,
     failed_cycles: u32,
+    /// CONNECT recovery alone does not restore DC eligibility after exclusion.
+    requires_probe_recovery: bool,
 }
 
 impl TelegramProbeWindow {
@@ -187,7 +189,9 @@ impl UpstreamState {
         self.telegram_health()
             .map_or((self.healthy, self.fails), |window| {
                 (
-                    self.healthy && window.failed_cycles < fail_threshold,
+                    self.healthy
+                        && !window.requires_probe_recovery
+                        && window.failed_cycles < fail_threshold,
                     self.fails.max(window.failed_cycles),
                 )
             })

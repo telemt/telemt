@@ -136,7 +136,11 @@ impl UpstreamManager {
             );
             if u.fails >= self.unhealthy_fail_threshold {
                 u.healthy = false;
-                if u.telegram_health().is_none() {
+                if let Some(window) = &mut u.telegram_probe
+                    && window.mode == UpstreamDcProbeMode::Telegram
+                {
+                    window.requires_probe_recovery = true;
+                } else {
                     warn!(
                         fails = u.fails,
                         threshold = self.unhealthy_fail_threshold,

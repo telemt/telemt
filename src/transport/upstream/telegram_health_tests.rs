@@ -313,6 +313,51 @@ async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() 
     assert_eq!(item.fails, 2);
     assert!(item.effective_latency_ms.is_some());
     assert_eq!(manager.select_upstream(Some(203), None).await, None);
+
+    // A late client CONNECT repairs the base state before the next probe.
+    complete_client_connect(&manager, &listener, &upstream, ConnectOnly).await;
+    assert!(manager.upstreams.read().await[0].healthy);
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 0);
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+    assert_eq!(manager.select_upstream(None, None).await, Some(0));
+
+    cycle(&manager, &listener, &groups, &[Invalid, Invalid, Invalid]).await;
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 1);
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+
+    complete_client_connect(&manager, &listener, &upstream, ConnectOnly).await;
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 1);
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+
+    cycle(&manager, &listener, &groups, &[Valid, Valid]).await;
+    assert!(first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 0);
+    assert_eq!(manager.select_upstream(Some(203), None).await, Some(0));
+
+    // A client failure and a background CONNECT failure share the base streak.
+    complete_client_connect(&manager, &listener, &upstream, Refuse).await;
+    assert!(first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 1);
+    cycle(&manager, &listener, &groups, &[Refuse, Refuse, Refuse]).await;
+    assert!(!first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 2);
+
+    complete_client_connect(&manager, &listener, &upstream, ConnectOnly).await;
+    assert!(manager.upstreams.read().await[0].healthy);
+    assert!(!first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 1);
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+
+    cycle(&manager, &listener, &groups, &[Valid, Valid]).await;
+    assert!(first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 0);
+    assert_eq!(manager.select_upstream(Some(203), None).await, Some(0));
 }
 
 async fn client_destination(

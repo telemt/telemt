@@ -1250,8 +1250,11 @@ regardless of the MTProto response. With a published `telegram` snapshot,
 `healthy` requires CONNECT health and a probe failure streak below
 `general.upstream_unhealthy_fail_threshold`. A successful probe cycle needs
 valid responses from at least three DC groups, or from all groups when the
-check has fewer than three. It resets the probe failure streak. A route marked
-unhealthy is excluded from DC selection until it recovers.
+check has fewer than three. It resets the probe failure streak. An excluded
+route with a published `telegram` snapshot needs a successful probe cycle to
+rejoin DC selection. `fails` is the maximum of the current CONNECT and probe
+failure streaks. This value can fall below the threshold while the route is
+still excluded.
 
 For a published `telegram` snapshot, `effective_latency_ms` averages successful
 `response_ms` values in that snapshot and is `null` when it contains no

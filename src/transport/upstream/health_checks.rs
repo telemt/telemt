@@ -296,15 +296,17 @@ impl UpstreamManager {
             }
 
             if let Some((mode, dc)) = results {
-                let previous_failures = u
-                    .telegram_health()
-                    .map_or(0, |previous| previous.failed_cycles);
+                let previous = u.telegram_health();
+                let previous_failures = previous.map_or(0, |window| window.failed_cycles);
                 let failed_cycles =
                     if require_response && responding_groups < required_healthy_groups {
                         previous_failures.saturating_add(1)
                     } else {
                         0
                     };
+                let requires_probe_recovery = failed_cycles != 0
+                    && (!u.healthy
+                        || previous.is_some_and(|window| window.requires_probe_recovery));
                 match (
                     previous_failures >= self.unhealthy_fail_threshold,
                     failed_cycles >= self.unhealthy_fail_threshold,
@@ -327,6 +329,7 @@ impl UpstreamManager {
                     mean_response_ms: (responding_groups != 0)
                         .then(|| response_ms_sum / responding_groups as f64),
                     failed_cycles,
+                    requires_probe_recovery,
                 });
             }
             u.last_check = std::time::Instant::now();
