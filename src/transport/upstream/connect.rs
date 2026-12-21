@@ -366,7 +366,7 @@ impl UpstreamManager {
                         .await?
                 };
 
-                debug!(config = ?config, "Socks5 connection");
+                debug!(upstream_id, "Socks5 connection");
                 // replace socks user:pass with config.selected_scope, if set
                 let scope: Option<&str> =
                     Some(config.selected_scope.as_str()).filter(|s| !s.is_empty());
