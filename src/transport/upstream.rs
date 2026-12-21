@@ -16,9 +16,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-use crate::config::{UpstreamConfig, UpstreamType};
+use crate::config::{GeneralConfig, UpstreamConfig, UpstreamDcProbeMode, UpstreamType};
 use crate::error::{ProxyError, Result};
 use crate::network::dns_overrides::{GenerationDnsResolver, split_host_port};
 use crate::protocol::constants::{TG_DATACENTER_PORT, TG_DATACENTERS_V4, TG_DATACENTERS_V6};
@@ -93,11 +94,29 @@ pub enum IpPreference {
 // ============= Upstream State =============
 
 #[derive(Debug)]
+struct TelegramProbeWindow {
+    mode: UpstreamDcProbeMode,
+    /// Ordered by the original DC ID for lookups on the selection path.
+    dc: Vec<UpstreamApiTelegramDcSnapshot>,
+    mean_response_ms: Option<f64>,
+    failed_cycles: u32,
+}
+
+impl TelegramProbeWindow {
+    fn response_ms(&self, dc_idx: i16) -> Option<f64> {
+        let dc = dc_idx.checked_abs()?;
+        let idx = self.dc.binary_search_by_key(&dc, |probe| probe.dc).ok()?;
+        self.dc[idx].response_ms
+    }
+}
+
+#[derive(Debug)]
 struct UpstreamState {
     config: UpstreamConfig,
     healthy: bool,
     fails: u32,
     last_check: std::time::Instant,
+    telegram_probe: Option<TelegramProbeWindow>,
     /// Per-DC latency EMA (index 0 = DC1, index 4 = DC5)
     dc_latency: [LatencyEma; NUM_DCS],
     /// Per-DC IP version preference (learned from connectivity tests)
@@ -113,6 +132,7 @@ impl UpstreamState {
             healthy: true,
             fails: 0,
             last_check: std::time::Instant::now(),
+            telegram_probe: None,
             dc_latency: [LatencyEma::new(0.3); NUM_DCS],
             dc_ip_pref: [IpPreference::Unknown; NUM_DCS],
             bind_rr: Arc::new(AtomicUsize::new(0)),
@@ -131,6 +151,22 @@ impl UpstreamState {
             // Unknown DC → default cluster (DC 2, index 1)
             Some(1)
         }
+    }
+
+    fn telegram_health(&self) -> Option<&TelegramProbeWindow> {
+        self.telegram_probe
+            .as_ref()
+            .filter(|window| window.mode == UpstreamDcProbeMode::Telegram)
+    }
+
+    fn dc_health(&self, fail_threshold: u32) -> (bool, u32) {
+        self.telegram_health()
+            .map_or((self.healthy, self.fails), |window| {
+                (
+                    self.healthy && window.failed_cycles < fail_threshold,
+                    self.fails.max(window.failed_cycles),
+                )
+            })
     }
 
     /// Get latency for a specific DC, falling back to average across all known DCs
@@ -268,6 +304,33 @@ pub struct UpstreamApiItemSnapshot {
     pub last_check_age_secs: u64,
     pub effective_latency_ms: Option<f64>,
     pub dc: Vec<UpstreamApiDcSnapshot>,
+    pub telegram_probe: Option<UpstreamApiTelegramProbeSnapshot>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpstreamApiTelegramProbeSnapshot {
+    pub mode: UpstreamDcProbeMode,
+    pub last_check_age_secs: u64,
+    pub dc: Vec<UpstreamApiTelegramDcSnapshot>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpstreamApiTelegramDcSnapshot {
+    pub dc: i16,
+    pub status: TelegramProbeStatus,
+    pub connect_ms: Option<f64>,
+    pub response_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramProbeStatus {
+    Ok,
+    Timeout,
+    InvalidResponse,
+    ConnectError,
+    IoError,
+    InternalError,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -319,6 +382,14 @@ struct HealthCheckGroup {
     v6_endpoints: Vec<SocketAddr>,
 }
 
+#[derive(Clone)]
+struct DcProbePolicy {
+    mode: UpstreamDcProbeMode,
+    interval: Duration,
+    timeout: Duration,
+    cancel: CancellationToken,
+}
+
 // ============= Upstream Manager =============
 
 #[derive(Clone)]
@@ -329,6 +400,7 @@ pub struct UpstreamManager {
     connect_budget: Duration,
     /// Per-attempt TCP connect timeout to Telegram DC (`[general] tg_connect`, seconds).
     tg_connect_timeout_secs: u64,
+    dc_probe: Option<DcProbePolicy>,
     unhealthy_fail_threshold: u32,
     connect_failfast_hard_errors: bool,
     no_upstreams_warn_epoch_ms: Arc<AtomicU64>,

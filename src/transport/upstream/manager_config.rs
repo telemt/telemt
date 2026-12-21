@@ -34,6 +34,7 @@ impl UpstreamManager {
             connect_retry_backoff: Duration::from_millis(connect_retry_backoff_ms),
             connect_budget: Duration::from_millis(connect_budget_ms.max(1)),
             tg_connect_timeout_secs: tg_connect_timeout_secs.max(1),
+            dc_probe: None,
             unhealthy_fail_threshold: unhealthy_fail_threshold.max(1),
             connect_failfast_hard_errors,
             no_upstreams_warn_epoch_ms: Arc::new(AtomicU64::new(0)),
@@ -46,6 +47,41 @@ impl UpstreamManager {
     pub(crate) fn with_dns_overrides(self, entries: &[String]) -> Result<Self> {
         self.dns_resolver.apply_entries(entries)?;
         Ok(self)
+    }
+
+    pub(crate) fn with_dc_probe(mut self, general: &GeneralConfig) -> Self {
+        self.dc_probe = (!general.use_middle_proxy
+            && general.upstream_dc_probe != UpstreamDcProbeMode::Connect)
+            .then(|| DcProbePolicy {
+                mode: general.upstream_dc_probe,
+                interval: Duration::from_secs(general.upstream_dc_probe_interval_secs),
+                timeout: Duration::from_millis(general.upstream_dc_probe_timeout_ms),
+                cancel: CancellationToken::new(),
+            });
+        self
+    }
+
+    pub(crate) fn uses_mtproto_health_checks(&self) -> bool {
+        self.dc_probe.is_some()
+    }
+
+    pub(crate) fn stop_mtproto_health_checks(&self) {
+        if let Some(policy) = &self.dc_probe {
+            policy.cancel.cancel();
+        }
+    }
+
+    pub(super) fn connect_latency_index(&self, dc: i16) -> Option<usize> {
+        if self
+            .dc_probe
+            .as_ref()
+            .is_none_or(|policy| policy.mode != UpstreamDcProbeMode::Telegram)
+        {
+            return UpstreamState::dc_array_idx(dc);
+        }
+
+        let dc = usize::from(dc.unsigned_abs());
+        (1..=NUM_DCS).contains(&dc).then(|| dc - 1)
     }
 
     /// Replaces DNS overrides for isolated upstream tests.
@@ -119,7 +155,8 @@ impl UpstreamManager {
         let mut upstreams = Vec::with_capacity(guard.len());
 
         for (idx, upstream) in guard.iter().enumerate() {
-            if upstream.healthy {
+            let (healthy, fails) = upstream.dc_health(self.unhealthy_fail_threshold);
+            if healthy {
                 summary.healthy_total += 1;
             } else {
                 summary.unhealthy_total += 1;
@@ -142,17 +179,31 @@ impl UpstreamManager {
                 });
             }
 
+            let last_check_age_secs = now.saturating_duration_since(upstream.last_check).as_secs();
+            let telegram_probe =
+                upstream
+                    .telegram_probe
+                    .as_ref()
+                    .map(|window| UpstreamApiTelegramProbeSnapshot {
+                        mode: window.mode,
+                        last_check_age_secs,
+                        dc: window.dc.clone(),
+                    });
             upstreams.push(UpstreamApiItemSnapshot {
                 upstream_id: idx,
                 route_kind,
                 address,
                 weight: upstream.config.weight,
                 scopes: upstream.config.scopes.clone(),
-                healthy: upstream.healthy,
-                fails: upstream.fails,
-                last_check_age_secs: now.saturating_duration_since(upstream.last_check).as_secs(),
-                effective_latency_ms: upstream.effective_latency(None),
+                healthy,
+                fails,
+                last_check_age_secs,
+                effective_latency_ms: upstream.telegram_health().map_or_else(
+                    || upstream.effective_latency(None),
+                    |window| window.mean_response_ms,
+                ),
                 dc,
+                telegram_probe,
             });
         }
 
@@ -166,7 +217,7 @@ impl UpstreamManager {
             healthy_total: 0,
         };
         for upstream in guard.iter() {
-            if upstream.healthy {
+            if upstream.dc_health(self.unhealthy_fail_threshold).0 {
                 summary.healthy_total += 1;
             }
         }

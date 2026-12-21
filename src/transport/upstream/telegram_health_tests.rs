@@ -1,0 +1,470 @@
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKS_CONNECTED: [u8; 10] = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+
+#[derive(Clone, Copy)]
+enum Reply {
+    Valid,
+    Invalid,
+    Silent,
+    Close,
+    Refuse,
+    ConnectOnly,
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+fn group(dc: i16) -> HealthCheckGroup {
+    HealthCheckGroup {
+        dc_idx: dc,
+        v4_endpoints: vec![loopback(dc as u16)],
+        v6_endpoints: Vec::new(),
+    }
+}
+
+fn socks_upstream(listener: &TcpListener, weight: u16, scope: &str) -> UpstreamConfig {
+    UpstreamConfig {
+        upstream_type: UpstreamType::Socks5 {
+            address: listener.local_addr().unwrap().to_string(),
+            interface: None,
+            username: None,
+            password: None,
+        },
+        weight,
+        enabled: true,
+        scopes: scope.to_string(),
+        selected_scope: String::new(),
+        ipv4: None,
+        ipv6: None,
+        prefer: None,
+    }
+}
+
+fn policy(mode: UpstreamDcProbeMode, timeout_ms: u64, fail_threshold: u32) -> GeneralConfig {
+    GeneralConfig {
+        use_middle_proxy: false,
+        upstream_dc_probe: mode,
+        upstream_dc_probe_timeout_ms: timeout_ms,
+        upstream_dc_probe_interval_secs: 1,
+        upstream_unhealthy_fail_threshold: fail_threshold,
+        ..GeneralConfig::default()
+    }
+}
+
+fn manager(configs: Vec<UpstreamConfig>, general: &GeneralConfig) -> UpstreamManager {
+    UpstreamManager::new(
+        configs,
+        1,
+        1,
+        1000,
+        1,
+        general.upstream_unhealthy_fail_threshold,
+        false,
+        Arc::new(Stats::new()),
+    )
+    .with_dc_probe(general)
+}
+
+async fn recv_socks_connect(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut hello = [0; 3];
+    peer.read_exact(&mut hello).await.unwrap();
+    assert_eq!(hello, [5, 1, 0]);
+    peer.write_all(&[5, 0]).await.unwrap();
+
+    let mut command = [0; 4];
+    peer.read_exact(&mut command).await.unwrap();
+    assert_eq!(&command[..3], &[5, 1, 0]);
+    let ip = match command[3] {
+        1 => {
+            let mut addr = [0; 4];
+            peer.read_exact(&mut addr).await.unwrap();
+            IpAddr::from(addr)
+        }
+        4 => {
+            let mut addr = [0; 16];
+            peer.read_exact(&mut addr).await.unwrap();
+            IpAddr::from(addr)
+        }
+        atyp => panic!("unexpected SOCKS5 address type {atyp}"),
+    };
+    let port = peer.read_u16().await.unwrap();
+    (peer, SocketAddr::new(ip, port))
+}
+
+async fn read_probe(peer: &mut TcpStream) -> [u8; 48] {
+    let mut request = [0; 48];
+    peer.read_exact(&mut request).await.unwrap();
+    assert_eq!(&request[..4], &[0xee; 4]);
+    request
+}
+
+fn valid_reply(request: &[u8; 48]) -> [u8; 80] {
+    let mut reply = [0u8; 80];
+    reply[0] = 76; // Frame length.
+    reply[12] = 1; // Server message ID.
+    reply[20] = 56; // Body length.
+    reply[24..28].copy_from_slice(&[0x63, 0x24, 0x16, 0x05]);
+    reply[28..44].copy_from_slice(&request[32..]);
+    reply[44..60].fill(0x31); // Server nonce.
+    reply[60..64].copy_from_slice(&[1, 7, 0, 0]); // TL bytes.
+    reply[64..72].copy_from_slice(&[0x15, 0xc4, 0xb5, 0x1c, 1, 0, 0, 0]);
+    reply
+}
+
+async fn serve(listener: &TcpListener, reply: Reply) -> SocketAddr {
+    let (mut peer, target) = recv_socks_connect(listener).await;
+    if matches!(reply, Reply::Refuse) {
+        peer.write_all(&[5, 1, 0, 1]).await.unwrap();
+        return target;
+    }
+    peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+    if matches!(reply, Reply::ConnectOnly) {
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        return target;
+    }
+
+    let request = read_probe(&mut peer).await;
+    match reply {
+        Reply::Valid => peer.write_all(&valid_reply(&request)).await.unwrap(),
+        Reply::Invalid => peer.write_all(&[0; 4]).await.unwrap(),
+        Reply::Silent => assert_eq!(peer.read(&mut [0]).await.unwrap(), 0),
+        Reply::Close => {}
+        _ => unreachable!(),
+    }
+    target
+}
+
+async fn cycle(
+    manager: &UpstreamManager,
+    listener: &TcpListener,
+    groups: &[HealthCheckGroup],
+    replies: &[Reply],
+) -> Vec<SocketAddr> {
+    let mut rotation = EndpointRotation::new();
+    let peer = async {
+        let mut targets = Vec::new();
+        for &reply in replies {
+            targets.push(serve(listener, reply).await);
+        }
+        targets
+    };
+    timeout(TEST_TIMEOUT, async {
+        let (_, targets) = tokio::join!(
+            manager.check_health_cycle(groups, true, true, true, &mut rotation),
+            peer,
+        );
+        targets
+    })
+    .await
+    .unwrap()
+}
+
+fn first_upstream(manager: &UpstreamManager) -> UpstreamApiItemSnapshot {
+    manager.try_api_snapshot().unwrap().upstreams.remove(0)
+}
+
+fn start_checks(
+    manager: &UpstreamManager,
+    activation: Option<watch::Receiver<bool>>,
+) -> JoinHandle<()> {
+    let manager = manager.clone();
+    tokio::spawn(async move {
+        manager
+            .run_health_checks_after_activation(false, true, false, HashMap::new(), activation)
+            .await;
+    })
+}
+
+#[tokio::test]
+async fn connect_and_middle_proxy_skip_probes_while_observe_counts_connect() {
+    use TelegramProbeStatus::{InvalidResponse, IoError, Timeout};
+    use UpstreamDcProbeMode::{Connect, Observe, Telegram};
+
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    for (mode, use_me, reply, status, healthy) in [
+        (Connect, false, Reply::ConnectOnly, None, true),
+        (Telegram, true, Reply::ConnectOnly, None, true),
+        (Observe, false, Reply::Invalid, Some(InvalidResponse), true),
+        (Observe, false, Reply::Silent, Some(Timeout), true),
+        (Observe, false, Reply::Close, Some(IoError), true),
+        (Telegram, false, Reply::Silent, Some(Timeout), false),
+    ] {
+        let general = GeneralConfig {
+            use_middle_proxy: use_me,
+            ..policy(mode, 500, 1)
+        };
+        let manager = manager(vec![socks_upstream(&listener, 1, "")], &general);
+        let dc = if mode == Observe { 203 } else { 2 };
+        cycle(&manager, &listener, &[group(dc)], &[reply]).await;
+        let item = first_upstream(&manager);
+        assert_eq!(item.healthy, healthy);
+        assert!(item.dc[1].latency_ema_ms.is_some());
+        assert_eq!(item.telegram_probe.is_some(), status.is_some());
+        if let Some(probe) = item.telegram_probe {
+            assert_eq!(probe.mode, mode);
+            assert_eq!(probe.dc[0].dc, dc);
+            assert_eq!(Some(probe.dc[0].status), status);
+            assert!(probe.dc[0].connect_ms.is_some());
+            assert_eq!(probe.dc[0].response_ms, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() {
+    use Reply::{ConnectOnly, Invalid, Refuse, Valid};
+    use TelegramProbeStatus::{ConnectError, InvalidResponse};
+
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let upstream = socks_upstream(&listener, 1, "");
+    let manager = manager(
+        vec![upstream.clone(), socks_upstream(&listener, 1, "edge")],
+        &policy(UpstreamDcProbeMode::Telegram, 1000, 2),
+    );
+    let v6 = "[::1]:203".parse().unwrap();
+    let groups = [
+        group(2),
+        HealthCheckGroup {
+            v6_endpoints: vec![v6],
+            ..group(203)
+        },
+    ];
+
+    let targets = cycle(&manager, &listener, &groups, &[Valid, Invalid, Valid]).await;
+    assert_eq!(targets, [loopback(2), v6, loopback(203)]);
+    let item = first_upstream(&manager);
+    let old_dc2_ema = item.dc[1].latency_ema_ms;
+    let probe = item.telegram_probe.unwrap();
+    assert_eq!(
+        probe.dc.iter().map(|row| row.dc).collect::<Vec<_>>(),
+        [2, 203]
+    );
+    assert!(probe.dc.iter().all(|row| row.response_ms.is_some()));
+
+    cycle(&manager, &listener, &groups, &[Refuse, Valid]).await;
+    let item = first_upstream(&manager);
+    assert!(item.healthy);
+    assert_eq!(item.fails, 1);
+    assert_eq!(item.dc[1].latency_ema_ms, old_dc2_ema);
+    let probe = item.telegram_probe.unwrap();
+    assert_eq!(probe.dc[0].status, ConnectError);
+    assert_eq!(probe.dc[0].connect_ms, None);
+    assert_eq!(probe.dc[0].response_ms, None);
+    assert_eq!(item.effective_latency_ms, probe.dc[1].response_ms);
+    assert_eq!(manager.select_upstream(Some(-2), None).await, Some(0));
+
+    cycle(&manager, &listener, &groups, &[Refuse, Refuse, Invalid]).await;
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 2);
+    assert_eq!(item.effective_latency_ms, None);
+    let probe = item.telegram_probe.unwrap();
+    assert_eq!(probe.dc[1].status, InvalidResponse);
+    assert!(probe.dc[1].connect_ms.is_some());
+    assert_eq!(probe.dc[1].response_ms, None);
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+
+    // A connection already selected when the cycle failed can still succeed.
+    complete_client_connect(&manager, &listener, &upstream, ConnectOnly).await;
+    assert!(!first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 2);
+    assert_eq!(manager.select_upstream(None, None).await, Some(0));
+
+    let scoped = manager.try_api_snapshot().unwrap().upstreams.remove(1);
+    assert!(scoped.telegram_probe.is_none());
+    manager.upstreams.write().await[1].healthy = false;
+    assert_eq!(
+        manager.select_upstream(Some(203), Some("edge")).await,
+        Some(1)
+    );
+
+    cycle(&manager, &listener, &groups, &[Valid, Valid]).await;
+    assert!(first_upstream(&manager).healthy);
+    assert_eq!(first_upstream(&manager).fails, 0);
+    assert_eq!(manager.select_upstream(Some(203), None).await, Some(0));
+
+    for _ in 0..2 {
+        complete_client_connect(&manager, &listener, &upstream, Refuse).await;
+    }
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 2);
+    assert!(item.effective_latency_ms.is_some());
+    assert_eq!(manager.select_upstream(Some(203), None).await, None);
+}
+
+async fn complete_client_connect(
+    manager: &UpstreamManager,
+    listener: &TcpListener,
+    config: &UpstreamConfig,
+    reply: Reply,
+) {
+    timeout(TEST_TIMEOUT, async {
+        let connect = async {
+            let result = manager
+                .connect_selected_upstream(0, config.clone(), loopback(203), Some(203), None)
+                .await;
+            assert_eq!(result.is_ok(), matches!(reply, Reply::ConnectOnly));
+        };
+        tokio::join!(connect, serve(listener, reply));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn telegram_prefers_exact_dc_confirmation_over_configured_weight() {
+    use Reply::{Invalid, Valid};
+
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let manager = manager(
+        vec![
+            socks_upstream(&listener, 1, ""),
+            socks_upstream(&listener, 0, ""),
+        ],
+        &policy(UpstreamDcProbeMode::Telegram, 1000, 2),
+    );
+    let groups = [group(1), group(2), group(3), group(203)];
+    cycle(
+        &manager,
+        &listener,
+        &groups,
+        &[Valid, Valid, Valid, Invalid, Invalid, Valid, Valid, Valid],
+    )
+    .await;
+
+    assert_eq!(manager.api_health_summary().await.healthy_total, 2);
+    assert_eq!(manager.select_upstream(Some(203), None).await, Some(1));
+    assert_eq!(manager.select_upstream(Some(-1), None).await, Some(0));
+    assert_eq!(manager.select_upstream(Some(i16::MIN), None).await, Some(0));
+    assert_eq!(manager.select_upstream(None, None).await, Some(0));
+}
+
+#[tokio::test]
+async fn telegram_connect_and_response_share_one_deadline() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let manager = manager(
+        vec![socks_upstream(&listener, 1, "")],
+        &policy(UpstreamDcProbeMode::Telegram, 500, 1),
+    );
+    let peer = async {
+        let (mut peer, _) = recv_socks_connect(&listener).await;
+        sleep(Duration::from_millis(300)).await;
+        peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+        let request = read_probe(&mut peer).await;
+        sleep(Duration::from_millis(300)).await;
+        // A reset while writing the late reply is equivalent to successful delivery too late.
+        let _ = peer.write_all(&valid_reply(&request)).await;
+    };
+    timeout(TEST_TIMEOUT, async {
+        let mut rotation = EndpointRotation::new();
+        let groups = [group(2)];
+        tokio::join!(
+            manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+            peer,
+        );
+    })
+    .await
+    .unwrap();
+    let item = first_upstream(&manager);
+    let probe = item.telegram_probe.unwrap();
+    let result = &probe.dc[0];
+    assert_eq!(result.status, TelegramProbeStatus::Timeout);
+    assert!(result.connect_ms.is_some());
+    assert_eq!(result.response_ms, None);
+}
+
+#[tokio::test]
+async fn generation_probes_wait_for_activation_and_stop_on_drain() {
+    use crate::config::ProxyConfig;
+    use crate::maestro::generation::test_runtime_generation_with_admission;
+
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let mut config: ProxyConfig = toml::from_str("").unwrap();
+    config.upstreams = vec![socks_upstream(&listener, 1, "")];
+    config.general = policy(UpstreamDcProbeMode::Telegram, 60_000, 2);
+    let (_, admission) = watch::channel(true);
+
+    timeout(TEST_TIMEOUT, async {
+        let (cancel_gate, cancel_rx) = watch::channel(false);
+        let candidate =
+            test_runtime_generation_with_admission(1, config.clone(), admission.clone());
+        let checks = start_checks(&candidate.upstream_manager, Some(cancel_rx));
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        candidate.stop_accepting_sessions();
+        cancel_gate.send_replace(true);
+        checks.await.unwrap();
+
+        let (activate, activation) = watch::channel(false);
+        let generation = test_runtime_generation_with_admission(2, config, admission);
+        let checks = start_checks(&generation.upstream_manager, Some(activation));
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+        activate.send_replace(true);
+
+        let (mut peer, _) = recv_socks_connect(&listener).await;
+        peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+        read_probe(&mut peer).await;
+        generation.stop_accepting_sessions();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        checks.await.unwrap();
+        assert!(
+            first_upstream(&generation.upstream_manager)
+                .telegram_probe
+                .is_none()
+        );
+        assert!(
+            timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn telegram_interval_starts_at_end_of_background_cycle() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let manager = manager(
+        vec![socks_upstream(&listener, 1, "")],
+        &policy(UpstreamDcProbeMode::Telegram, 2500, 2),
+    );
+    let checks = start_checks(&manager, None);
+    timeout(TEST_TIMEOUT, async {
+        for _ in 1..NUM_DCS {
+            serve(&listener, Reply::Valid).await;
+        }
+        let (mut peer, _) = recv_socks_connect(&listener).await;
+        peer.write_all(&SOCKS_CONNECTED).await.unwrap();
+        let request = read_probe(&mut peer).await;
+        sleep(Duration::from_millis(700)).await;
+        peer.write_all(&valid_reply(&request)).await.unwrap();
+
+        assert!(
+            timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err()
+        );
+        let (_next_connection, _) = listener.accept().await.unwrap();
+        manager.stop_mtproto_health_checks();
+        checks.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

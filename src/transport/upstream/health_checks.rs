@@ -1,6 +1,37 @@
 use super::*;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout_at};
+
+type EndpointRotation = HashMap<(usize, i16, bool), usize>;
 
 impl UpstreamManager {
+    pub(crate) async fn run_health_checks_after_activation(
+        &self,
+        prefer_ipv6: bool,
+        ipv4_enabled: bool,
+        ipv6_enabled: bool,
+        dc_overrides: HashMap<String, Vec<String>>,
+        activation: Option<watch::Receiver<bool>>,
+    ) {
+        let checks = self.run_health_checks(prefer_ipv6, ipv4_enabled, ipv6_enabled, dc_overrides);
+        if let Some(policy) = &self.dc_probe {
+            tokio::select! {
+                biased;
+                _ = policy.cancel.cancelled() => {}
+                _ = async {
+                    if let Some(mut activation) = activation
+                        && activation.wait_for(|active| *active).await.is_err()
+                    {
+                        return;
+                    }
+                    checks.await;
+                } => {}
+            }
+        } else {
+            checks.await;
+        }
+    }
+
     /// Background health check based on reachable DC groups through each upstream.
     /// Upstream stays healthy while at least `MIN_HEALTHY_DC_GROUPS` groups are reachable.
     pub async fn run_health_checks(
@@ -28,192 +59,314 @@ impl UpstreamManager {
             health_ipv6_enabled,
             &dc_overrides,
         );
-        let required_healthy_groups = Self::required_healthy_group_count(groups.len());
-        let mut endpoint_rotation: HashMap<(usize, i16, bool), usize> = HashMap::new();
+        let mut endpoint_rotation = EndpointRotation::new();
 
         if groups.is_empty() {
             warn!("No DC groups available for upstream health-checks");
         }
 
+        let interval = self
+            .dc_probe
+            .as_ref()
+            .map_or(Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS), |policy| {
+                policy.interval
+            });
+        if self.dc_probe.is_none() {
+            sleep(interval).await;
+        }
         loop {
-            tokio::time::sleep(Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS)).await;
+            self.check_health_cycle(
+                &groups,
+                prefer_ipv6,
+                ipv4_enabled,
+                ipv6_enabled,
+                &mut endpoint_rotation,
+            )
+            .await;
+            sleep(interval).await;
+        }
+    }
 
-            if groups.is_empty() || required_healthy_groups == 0 {
-                continue;
-            }
+    async fn check_health_cycle(
+        &self,
+        groups: &[HealthCheckGroup],
+        prefer_ipv6: bool,
+        ipv4_enabled: bool,
+        ipv6_enabled: bool,
+        endpoint_rotation: &mut EndpointRotation,
+    ) {
+        let required_healthy_groups = Self::required_healthy_group_count(groups.len());
+        if required_healthy_groups == 0 {
+            return;
+        }
+        let require_response = self
+            .dc_probe
+            .as_ref()
+            .is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram);
+        let target_upstreams: Vec<usize> = {
+            let guard = self.upstreams.read().await;
+            let has_unscoped = guard
+                .iter()
+                .any(|upstream| Self::is_unscoped_upstream(&upstream.config));
+            guard
+                .iter()
+                .enumerate()
+                .filter(|(_, upstream)| {
+                    Self::should_check_in_default_dc_connectivity(has_unscoped, &upstream.config)
+                })
+                .map(|(idx, _)| idx)
+                .collect()
+        };
 
-            let target_upstreams: Vec<usize> = {
+        for i in target_upstreams {
+            let (config, bind_rr) = {
                 let guard = self.upstreams.read().await;
-                let has_unscoped = guard
-                    .iter()
-                    .any(|upstream| Self::is_unscoped_upstream(&upstream.config));
-                guard
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, upstream)| {
-                        Self::should_check_in_default_dc_connectivity(
-                            has_unscoped,
-                            &upstream.config,
-                        )
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect()
+                let u = &guard[i];
+                (u.config.clone(), u.bind_rr.clone())
             };
+            let (upstream_ipv4_enabled, upstream_ipv6_enabled) =
+                Self::resolve_probe_dc_families(&config, ipv4_enabled, ipv6_enabled);
+            let upstream_prefer_ipv6 = config.prefer_ipv6(prefer_ipv6);
 
-            for i in target_upstreams {
-                let (config, bind_rr) = {
-                    let guard = self.upstreams.read().await;
-                    let u = &guard[i];
-                    (u.config.clone(), u.bind_rr.clone())
-                };
-                let (upstream_ipv4_enabled, upstream_ipv6_enabled) =
-                    Self::resolve_probe_dc_families(&config, ipv4_enabled, ipv6_enabled);
-                let upstream_prefer_ipv6 = config.prefer_ipv6(prefer_ipv6);
+            let mut connected_groups = 0usize;
+            let mut responding_groups = 0usize;
+            let mut response_ms_sum = 0.0;
+            let mut latency_updates = Vec::new();
+            // The group builder orders entries by DC ID, which also orders this snapshot.
+            let mut results = self
+                .dc_probe
+                .as_ref()
+                .map(|policy| (policy.mode, Vec::with_capacity(groups.len())));
 
-                let mut healthy_groups = 0usize;
-                let mut latency_updates: Vec<(usize, f64)> = Vec::new();
+            for group in groups {
+                let mut best: Option<UpstreamApiTelegramDcSnapshot> = None;
 
-                for group in &groups {
-                    let mut group_ok = false;
-                    let mut group_rtt_ms = None;
+                'families: for (is_primary, endpoints) in
+                    Self::health_check_endpoint_order(group, upstream_prefer_ipv6)
+                {
+                    let filtered_endpoints: Vec<SocketAddr> = endpoints
+                        .iter()
+                        .copied()
+                        .filter(|endpoint| {
+                            if endpoint.is_ipv4() {
+                                upstream_ipv4_enabled
+                            } else {
+                                upstream_ipv6_enabled
+                            }
+                        })
+                        .collect();
 
-                    for (is_primary, endpoints) in
-                        Self::health_check_endpoint_order(group, upstream_prefer_ipv6)
-                    {
-                        if endpoints.is_empty() {
-                            continue;
-                        }
+                    if filtered_endpoints.is_empty() {
+                        continue;
+                    }
 
-                        let filtered_endpoints: Vec<SocketAddr> = endpoints
-                            .iter()
-                            .copied()
-                            .filter(|endpoint| {
-                                if endpoint.is_ipv4() {
-                                    upstream_ipv4_enabled
-                                } else {
-                                    upstream_ipv6_enabled
-                                }
-                            })
-                            .collect();
+                    let rotation_key = (i, group.dc_idx, is_primary);
+                    let len = filtered_endpoints.len();
+                    let start_idx = *endpoint_rotation.entry(rotation_key).or_insert(0) % len;
 
-                        if filtered_endpoints.is_empty() {
-                            continue;
-                        }
-
-                        let rotation_key = (i, group.dc_idx, is_primary);
-                        let start_idx = *endpoint_rotation.entry(rotation_key).or_insert(0)
-                            % filtered_endpoints.len();
-                        let mut next_idx = (start_idx + 1) % filtered_endpoints.len();
-
-                        for step in 0..filtered_endpoints.len() {
-                            let endpoint_idx = (start_idx + step) % filtered_endpoints.len();
-                            let endpoint = filtered_endpoints[endpoint_idx];
-
-                            let start = Instant::now();
-                            let result = tokio::time::timeout(
-                                Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
-                                self.connect_via_upstream(
-                                    i,
-                                    &config,
-                                    endpoint,
-                                    Some(bind_rr.clone()),
-                                    Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
-                                ),
+                    for step in 0..len {
+                        let idx = (start_idx + step) % len;
+                        let attempt = self
+                            .check_health_endpoint(
+                                rotation_key,
+                                &config,
+                                &bind_rr,
+                                filtered_endpoints[idx],
                             )
                             .await;
-
-                            match result {
-                                Ok(Ok(_stream)) => {
-                                    group_ok = true;
-                                    group_rtt_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-                                    next_idx = (endpoint_idx + 1) % filtered_endpoints.len();
-                                    break;
-                                }
-                                Ok(Err(e)) => {
-                                    debug!(
-                                        upstream = i,
-                                        dc = group.dc_idx,
-                                        endpoint = %endpoint,
-                                        primary = is_primary,
-                                        error = %e,
-                                        "Health-check endpoint failed"
-                                    );
-                                }
-                                Err(_) => {
-                                    debug!(
-                                        upstream = i,
-                                        dc = group.dc_idx,
-                                        endpoint = %endpoint,
-                                        primary = is_primary,
-                                        "Health-check endpoint timed out"
-                                    );
-                                }
-                            }
-                        }
-
-                        endpoint_rotation.insert(rotation_key, next_idx);
-
+                        let group_ok = if require_response {
+                            attempt.response_ms.is_some()
+                        } else {
+                            attempt.connect_ms.is_some()
+                        };
                         if group_ok {
-                            break;
+                            endpoint_rotation.insert(rotation_key, (idx + 1) % len);
+                            best = Some(attempt);
+                            break 'families;
+                        }
+                        if best.as_ref().is_none_or(|saved| {
+                            saved.connect_ms.is_none() && attempt.connect_ms.is_some()
+                        }) {
+                            best = Some(attempt);
                         }
                     }
 
-                    if group_ok {
-                        healthy_groups += 1;
-                        if let (Some(dc_array_idx), Some(rtt_ms)) =
-                            (UpstreamState::dc_array_idx(group.dc_idx), group_rtt_ms)
-                        {
-                            latency_updates.push((dc_array_idx, rtt_ms));
+                    endpoint_rotation.insert(rotation_key, (start_idx + 1) % len);
+                }
+
+                if let Some(attempt) = best {
+                    if let Some(connect_ms) = attempt.connect_ms {
+                        connected_groups += 1;
+                        if let Some(dc_idx) = self.connect_latency_index(group.dc_idx) {
+                            latency_updates.push((dc_idx, connect_ms));
                         }
                     }
-                }
-
-                let mut guard = self.upstreams.write().await;
-                let u = &mut guard[i];
-
-                for (dc_array_idx, rtt_ms) in latency_updates {
-                    u.dc_latency[dc_array_idx].update(rtt_ms);
-                }
-
-                if healthy_groups >= required_healthy_groups {
-                    if !u.healthy {
-                        info!(
-                            upstream = i,
-                            healthy_groups,
-                            total_groups = groups.len(),
-                            required_groups = required_healthy_groups,
-                            "Upstream recovered by DC-group health threshold"
-                        );
+                    if let Some(response_ms) = attempt.response_ms {
+                        response_ms_sum += response_ms;
+                        responding_groups += 1;
                     }
-                    u.healthy = true;
-                    u.fails = 0;
-                } else {
-                    u.fails += 1;
+                    if let Some((_, dc)) = &mut results {
+                        dc.push(attempt);
+                    }
+                }
+            }
+
+            let mut guard = self.upstreams.write().await;
+            let u = &mut guard[i];
+
+            for (dc_idx, connect_ms) in latency_updates {
+                u.dc_latency[dc_idx].update(connect_ms);
+            }
+
+            if connected_groups >= required_healthy_groups {
+                if !u.healthy && !require_response {
+                    info!(
+                        upstream = i,
+                        healthy_groups = connected_groups,
+                        total_groups = groups.len(),
+                        required_groups = required_healthy_groups,
+                        "Upstream recovered by DC-group health threshold"
+                    );
+                }
+                u.healthy = true;
+                u.fails = 0;
+            } else {
+                u.fails = u.fails.saturating_add(1);
+                if !require_response {
                     debug!(
                         upstream = i,
-                        healthy_groups,
+                        healthy_groups = connected_groups,
                         total_groups = groups.len(),
                         required_groups = required_healthy_groups,
                         fails = u.fails,
                         "Upstream health-check below DC-group threshold"
                     );
-                    if u.fails >= self.unhealthy_fail_threshold {
-                        u.healthy = false;
+                }
+                if u.fails >= self.unhealthy_fail_threshold {
+                    u.healthy = false;
+                    if !require_response {
                         warn!(
                             upstream = i,
-                            healthy_groups,
+                            healthy_groups = connected_groups,
                             total_groups = groups.len(),
                             required_groups = required_healthy_groups,
                             fails = u.fails,
-                            threshold = self.unhealthy_fail_threshold,
                             "Upstream unhealthy (insufficient reachable DC groups)"
                         );
                     }
                 }
+            }
 
-                u.last_check = std::time::Instant::now();
+            if let Some((mode, dc)) = results {
+                let previous_failures = u
+                    .telegram_health()
+                    .map_or(0, |previous| previous.failed_cycles);
+                let failed_cycles =
+                    if require_response && responding_groups < required_healthy_groups {
+                        previous_failures.saturating_add(1)
+                    } else {
+                        0
+                    };
+                match (
+                    previous_failures >= self.unhealthy_fail_threshold,
+                    failed_cycles >= self.unhealthy_fail_threshold,
+                ) {
+                    (false, true) => warn!(
+                        upstream = i,
+                        failed_cycles, "Upstream unhealthy after Telegram DC probe failures"
+                    ),
+                    (true, false) => {
+                        info!(upstream = i, "Upstream recovered by Telegram DC probes")
+                    }
+                    _ => {}
+                }
+                u.telegram_probe = Some(TelegramProbeWindow {
+                    mode,
+                    dc,
+                    mean_response_ms: (responding_groups != 0)
+                        .then(|| response_ms_sum / responding_groups as f64),
+                    failed_cycles,
+                });
+            }
+            u.last_check = std::time::Instant::now();
+        }
+    }
+
+    async fn check_health_endpoint(
+        &self,
+        (upstream, dc, primary): (usize, i16, bool),
+        config: &UpstreamConfig,
+        bind_rr: &Arc<AtomicUsize>,
+        endpoint: SocketAddr,
+    ) -> UpstreamApiTelegramDcSnapshot {
+        let budget = self.dc_probe.as_ref().map_or(
+            Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
+            |policy| policy.timeout,
+        );
+        let start = Instant::now();
+        let deadline = start + budget;
+        let mut result = UpstreamApiTelegramDcSnapshot {
+            dc,
+            status: TelegramProbeStatus::Timeout,
+            connect_ms: None,
+            response_ms: None,
+        };
+        match timeout_at(
+            deadline,
+            self.connect_via_upstream(upstream, config, endpoint, Some(bind_rr.clone()), budget),
+        )
+        .await
+        {
+            Ok(Ok((mut stream, _))) => {
+                result.connect_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                result.status = TelegramProbeStatus::Ok;
+                if self.dc_probe.is_some() {
+                    result.status = match timeout_at(deadline, telegram_probe::probe(&mut stream))
+                        .await
+                    {
+                        Ok(Ok(())) => {
+                            result.response_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                            TelegramProbeStatus::Ok
+                        }
+                        Ok(Err(error)) if is_timeout_error(&error) => TelegramProbeStatus::Timeout,
+                        Ok(Err(
+                            ProxyError::InvalidHandshake(_)
+                            | ProxyError::InvalidMessageLength { .. },
+                        )) => TelegramProbeStatus::InvalidResponse,
+                        Ok(Err(ProxyError::Io(_))) => TelegramProbeStatus::IoError,
+                        Ok(Err(_)) => TelegramProbeStatus::InternalError,
+                        Err(_) => TelegramProbeStatus::Timeout,
+                    };
+                }
+            }
+            Ok(Err(error)) => {
+                if self.dc_probe.is_none() {
+                    debug!(
+                        upstream,
+                        dc,
+                        endpoint = %endpoint,
+                        primary,
+                        error = %error,
+                        "Health-check endpoint failed"
+                    );
+                }
+                if !is_timeout_error(&error) {
+                    result.status = TelegramProbeStatus::ConnectError;
+                }
+            }
+            Err(_) => {
+                if self.dc_probe.is_none() {
+                    debug!(
+                        upstream,
+                        dc,
+                        endpoint = %endpoint,
+                        primary,
+                        "Health-check endpoint timed out"
+                    );
+                }
             }
         }
+        result
     }
 
     /// Get the preferred IP for a DC (for use by other components)
@@ -241,3 +394,14 @@ impl UpstreamManager {
         Some(SocketAddr::new(ip, TG_DATACENTER_PORT))
     }
 }
+
+fn is_timeout_error(error: &ProxyError) -> bool {
+    matches!(
+        error,
+        ProxyError::ConnectionTimeout { .. } | ProxyError::TgHandshakeTimeout
+    ) || matches!(error, ProxyError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
+}
+
+#[cfg(test)]
+#[path = "telegram_health_tests.rs"]
+mod telegram_health_tests;

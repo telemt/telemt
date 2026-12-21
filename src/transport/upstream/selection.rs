@@ -14,7 +14,7 @@ impl UpstreamManager {
         // Scope filter:
         //   If scope is set: only scoped and matched items
         //   If scope is not set: only unscoped items
-        let filtered_upstreams: Vec<usize> = upstreams
+        let mut filtered_upstreams: Vec<usize> = upstreams
             .iter()
             .enumerate()
             .filter(|(_, u)| {
@@ -29,13 +29,6 @@ impl UpstreamManager {
             .map(|(i, _)| i)
             .collect();
 
-        // Healthy filter
-        let healthy: Vec<usize> = filtered_upstreams
-            .iter()
-            .filter(|&&i| upstreams[i].healthy)
-            .copied()
-            .collect();
-
         if filtered_upstreams.is_empty() {
             if Self::should_emit_warn(self.no_upstreams_warn_epoch_ms.as_ref(), 5_000) {
                 warn!(
@@ -46,7 +39,31 @@ impl UpstreamManager {
             return None;
         }
 
+        let telegram_dc = dc_idx.filter(|_| {
+            self.dc_probe
+                .as_ref()
+                .is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram)
+        });
+        let mut healthy: Vec<usize> = filtered_upstreams
+            .iter()
+            .copied()
+            .filter(|&i| {
+                if telegram_dc.is_some() {
+                    upstreams[i].dc_health(self.unhealthy_fail_threshold).0
+                } else {
+                    upstreams[i].healthy
+                }
+            })
+            .collect();
+
         if healthy.is_empty() {
+            if telegram_dc.is_some() {
+                // A completed Telegram health check owns eligibility for DC traffic.
+                filtered_upstreams.retain(|&i| upstreams[i].telegram_health().is_none());
+                if filtered_upstreams.is_empty() {
+                    return None;
+                }
+            }
             if Self::should_emit_warn(self.no_healthy_warn_epoch_ms.as_ref(), 5_000) {
                 warn!(
                     scope = scope,
@@ -56,6 +73,18 @@ impl UpstreamManager {
             return Some(filtered_upstreams[rand::rng().random_range(0..filtered_upstreams.len())]);
         }
 
+        if let Some(dc) = telegram_dc.filter(|_| healthy.len() > 1) {
+            let confirmed = |&i: &usize| {
+                upstreams[i]
+                    .telegram_health()
+                    .and_then(|window| window.response_ms(dc))
+                    .is_some()
+            };
+            if healthy.iter().any(&confirmed) {
+                healthy.retain(confirmed);
+            }
+        }
+
         if healthy.len() == 1 {
             return Some(healthy[0]);
         }
@@ -63,9 +92,16 @@ impl UpstreamManager {
         let weights: Vec<(usize, f64)> = healthy
             .iter()
             .map(|&i| {
-                let base = upstreams[i].config.weight as f64;
-                let latency_factor = upstreams[i]
-                    .effective_latency(dc_idx)
+                let upstream = &upstreams[i];
+                let base = upstream.config.weight as f64;
+                let latency = if let Some(dc) = telegram_dc
+                    && let Some(window) = upstream.telegram_health()
+                {
+                    window.response_ms(dc).or(window.mean_response_ms)
+                } else {
+                    upstream.effective_latency(dc_idx)
+                };
+                let latency_factor = latency
                     .map(|ms| if ms > 1.0 { 1000.0 / ms } else { 1000.0 })
                     .unwrap_or(1.0);
 
