@@ -429,6 +429,7 @@ struct DcProbePolicy {
 #[derive(Clone)]
 pub struct UpstreamManager {
     upstreams: Arc<RwLock<Vec<UpstreamState>>>,
+    has_unscoped: bool,
     connect_retry_attempts: u32,
     connect_retry_backoff: Duration,
     connect_budget: Duration,

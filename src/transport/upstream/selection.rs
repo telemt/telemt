@@ -77,7 +77,7 @@ impl UpstreamManager {
             let has_ipv6 = addresses.iter().any(SocketAddr::is_ipv6);
             let permitted = |&i: &usize| {
                 let state = &upstreams[i];
-                let policy = self.telegram_policy_for_upstream(state)?;
+                let policy = self.telegram_policy_for_upstream(&state.config)?;
                 let (ipv4, ipv6) = policy.target_families(state, dc);
                 Some((ipv4 && has_ipv4) || (ipv6 && has_ipv6))
             };

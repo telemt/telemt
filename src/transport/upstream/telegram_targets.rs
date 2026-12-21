@@ -110,11 +110,10 @@ impl UpstreamManager {
 
     pub(super) fn telegram_policy_for_upstream(
         &self,
-        state: &UpstreamState,
+        config: &UpstreamConfig,
     ) -> Option<&DcProbePolicy> {
-        self.telegram_policy().filter(|_| {
-            state.telegram_health().is_some() || Self::is_unscoped_upstream(&state.config)
-        })
+        self.health_probe_policy(config)
+            .filter(|policy| policy.mode == UpstreamDcProbeMode::Telegram)
     }
 
     pub(super) fn resolve_selected_dc_target(
@@ -127,7 +126,7 @@ impl UpstreamManager {
             return Ok(target);
         };
         let preference = state.dc_preference(dc);
-        let Some(policy) = self.telegram_policy_for_upstream(state) else {
+        let Some(policy) = self.telegram_policy_for_upstream(&state.config) else {
             return Self::resolve_runtime_dc_target(target, Some(dc), &state.config, preference);
         };
 

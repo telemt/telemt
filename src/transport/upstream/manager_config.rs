@@ -22,14 +22,18 @@ impl UpstreamManager {
         connect_failfast_hard_errors: bool,
         stats: Arc<Stats>,
     ) -> Self {
-        let states = configs
+        let states: Vec<_> = configs
             .into_iter()
             .filter(|c| c.enabled)
             .map(UpstreamState::new)
             .collect();
+        let has_unscoped = states
+            .iter()
+            .any(|state| Self::is_unscoped_upstream(&state.config));
 
         Self {
             upstreams: Arc::new(RwLock::new(states)),
+            has_unscoped,
             connect_retry_attempts: connect_retry_attempts.max(1),
             connect_retry_backoff: Duration::from_millis(connect_retry_backoff_ms),
             connect_budget: Duration::from_millis(connect_budget_ms.max(1)),
@@ -89,12 +93,8 @@ impl UpstreamManager {
         }
     }
 
-    pub(super) fn connect_latency_index(&self, dc: i16) -> Option<usize> {
-        if self
-            .dc_probe
-            .as_ref()
-            .is_none_or(|policy| policy.mode != UpstreamDcProbeMode::Telegram)
-        {
+    pub(super) fn connect_latency_index(&self, config: &UpstreamConfig, dc: i16) -> Option<usize> {
+        if self.telegram_policy_for_upstream(config).is_none() {
             return UpstreamState::dc_array_idx(dc);
         }
 

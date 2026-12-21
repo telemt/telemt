@@ -512,6 +512,77 @@ async fn telegram_client_override_obeys_runtime_families_before_first_window() {
 }
 
 #[tokio::test]
+async fn scoped_direct_telegram_policy_applies_before_first_window() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let v4 = listener.local_addr().unwrap();
+    let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, v4.port()));
+    let overrides = HashMap::from([("203".to_string(), vec![v6.to_string()])]);
+    let general = policy(UpstreamDcProbeMode::Telegram, 1000, 2);
+    let scoped = UpstreamConfig {
+        upstream_type: UpstreamType::Direct {
+            interface: None,
+            bind_addresses: None,
+            bindtodevice: None,
+        },
+        weight: 1,
+        enabled: true,
+        scopes: "edge".to_string(),
+        selected_scope: String::new(),
+        ipv4: None,
+        ipv6: None,
+        prefer: None,
+    };
+
+    for unscoped_enabled in [None, Some(false), Some(true)] {
+        let mut configs = vec![scoped.clone()];
+        if let Some(enabled) = unscoped_enabled {
+            configs.push(UpstreamConfig {
+                enabled,
+                scopes: String::new(),
+                ..scoped.clone()
+            });
+        }
+        let manager = manager_with_overrides(configs, &general, &overrides);
+        manager.set_telegram_dc_families(true, false);
+
+        let legacy = unscoped_enabled == Some(true);
+        if legacy {
+            let states = manager.upstreams.read().await;
+            assert_eq!(
+                manager
+                    .resolve_selected_dc_target(v6, Some(203), &states[0])
+                    .unwrap(),
+                v6
+            );
+        } else {
+            let result = timeout(TEST_TIMEOUT, manager.connect(v6, Some(203), Some("edge")))
+                .await
+                .unwrap();
+            assert!(matches!(
+                result,
+                Err(ProxyError::Config(message)) if message.contains("family policy")
+            ));
+        }
+
+        timeout(TEST_TIMEOUT, async {
+            let (stream, peer) = tokio::join!(
+                manager.connect(v4, Some(203), Some("edge")),
+                listener.accept()
+            );
+            let _stream = stream.unwrap();
+            let _peer = peer.unwrap();
+        })
+        .await
+        .unwrap();
+
+        let item = first_upstream(&manager);
+        assert!(item.telegram_probe.is_none());
+        assert_eq!(item.dc[1].latency_ema_ms.is_some(), legacy);
+        assert_eq!(item.effective_latency_ms, item.dc[1].latency_ema_ms);
+    }
+}
+
+#[tokio::test]
 async fn telegram_selection_prioritizes_eligible_override_families_before_weight() {
     let ipv4_listener = TcpListener::bind(loopback(0)).await.unwrap();
     let ipv6_listener = TcpListener::bind(loopback(0)).await.unwrap();

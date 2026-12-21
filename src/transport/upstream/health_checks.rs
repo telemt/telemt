@@ -91,14 +91,15 @@ impl UpstreamManager {
         }
     }
 
-    fn health_probe_policy(&self, config: &UpstreamConfig) -> Option<&DcProbePolicy> {
+    pub(super) fn health_probe_policy(&self, config: &UpstreamConfig) -> Option<&DcProbePolicy> {
         // Scoped SOCKS clients select credentials that background checks do not have.
         self.dc_probe.as_ref().filter(|_| {
-            Self::is_unscoped_upstream(config)
-                || !matches!(
-                    &config.upstream_type,
-                    UpstreamType::Socks4 { .. } | UpstreamType::Socks5 { .. }
-                )
+            Self::should_check_in_default_dc_connectivity(self.has_unscoped, config)
+                && (Self::is_unscoped_upstream(config)
+                    || !matches!(
+                        &config.upstream_type,
+                        UpstreamType::Socks4 { .. } | UpstreamType::Socks5 { .. }
+                    ))
         })
     }
 
@@ -116,14 +117,14 @@ impl UpstreamManager {
         }
         let target_upstreams: Vec<usize> = {
             let guard = self.upstreams.read().await;
-            let has_unscoped = guard
-                .iter()
-                .any(|upstream| Self::is_unscoped_upstream(&upstream.config));
             guard
                 .iter()
                 .enumerate()
                 .filter(|(_, upstream)| {
-                    Self::should_check_in_default_dc_connectivity(has_unscoped, &upstream.config)
+                    Self::should_check_in_default_dc_connectivity(
+                        self.has_unscoped,
+                        &upstream.config,
+                    )
                 })
                 .map(|(idx, _)| idx)
                 .collect()
@@ -223,12 +224,7 @@ impl UpstreamManager {
                 if let Some(attempt) = best {
                     if let Some(connect_ms) = attempt.connect_ms {
                         connected_groups += 1;
-                        let dc_idx = if require_response {
-                            self.connect_latency_index(group.dc_idx)
-                        } else {
-                            UpstreamState::dc_array_idx(group.dc_idx)
-                        };
-                        if let Some(dc_idx) = dc_idx {
+                        if let Some(dc_idx) = self.connect_latency_index(&config, group.dc_idx) {
                             latency_updates.push((dc_idx, connect_ms));
                         }
                     }
