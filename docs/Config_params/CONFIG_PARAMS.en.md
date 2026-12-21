@@ -275,6 +275,9 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
 | [`tg_connect`](#tg_connect) | `u64` | `10` | `✘` |
 | [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) | `u32` | `5` | `✘` |
 | [`upstream_connect_failfast_hard_errors`](#upstream_connect_failfast_hard_errors) | `bool` | `false` | `✘` |
+| [`upstream_dc_probe`](#upstream_dc_probe) | `"connect"`, `"observe"` or `"telegram"` | `"connect"` | `✘` |
+| [`upstream_dc_probe_interval_secs`](#upstream_dc_probe_interval_secs) | `u64` | `30` | `✘` |
+| [`upstream_dc_probe_timeout_ms`](#upstream_dc_probe_timeout_ms) | `u64` | `5000` | `✘` |
 | [`stun_iface_mismatch_ignore`](#stun_iface_mismatch_ignore) | `bool` | `false` | `✘` |
 | [`unknown_dc_log_path`](#unknown_dc_log_path) | `String` | `"unknown-dc.txt"` | `✘` |
 | [`unknown_dc_file_log_enabled`](#unknown_dc_file_log_enabled) | `bool` | `false` | `✘` |
@@ -1092,6 +1095,51 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     [general]
     upstream_connect_failfast_hard_errors = false
     ```
+
+## upstream_dc_probe
+
+  - The MTProto modes `observe` and `telegram` require [`general.use_middle_proxy = false`](#use_middle_proxy) for Direct-DC routing.
+  - `connect` (default) measures connection setup. For SOCKS5 this includes the CONNECT reply. A local proxy can acknowledge CONNECT before reaching Telegram.
+  - `observe` measures and reports the MTProto probe result separately. A successful connection counts even if the DC stays silent or sends an invalid response.
+  - `telegram` counts only valid probe responses for upstream health. After [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) consecutive failed cycles, an upstream is marked unhealthy and excluded from route selection until it recovers. Selection prefers healthy routes with a confirmed response for the target DC. If none has one, the usual selection among healthy routes applies.
+  - In `telegram`, a DC with `dc_overrides` uses only its explicit addresses. A confirmed endpoint can take priority within the same DC group. `observe` keeps the usual CONNECT targets.
+  - For SOCKS4 and SOCKS5 upstreams with `scopes` set, any background check uses the existing CONNECT check.
+  - Startup checks whether a TCP connection can be opened in all three modes. In the MTProto modes, the first probe cycle starts in the background immediately after startup.
+  - Both MTProto modes send an unencrypted `req_pq_multi` with a random nonce as its only parameter. They check for `resPQ` with the same nonce. Server identity requires a separate authenticated exchange.
+  - **Example**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    ```
+
+## upstream_dc_probe_interval_secs
+
+  - The range is 1 to 86400 seconds. The default is 30 seconds.
+  - Applies to periodic `observe` and `telegram` checks. The wait starts after the previous cycle finishes, so cycles run sequentially.
+  - **Example**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    upstream_dc_probe_interval_secs = 30
+    ```
+
+## upstream_dc_probe_timeout_ms
+
+  - The range is 1 to 60000 milliseconds. The default is 5000 milliseconds.
+  - Applies to periodic `observe` and `telegram` checks. Each endpoint gets one time budget covering both connection setup and the MTProto response.
+  - **Example**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "telegram"
+    upstream_dc_probe_timeout_ms = 5000
+    ```
+
 ## stun_iface_mismatch_ignore
   - **Constraints / validation**: `bool`.
   - **Description**: Compatibility flag reserved for future use. Currently this key is parsed but not used by the runtime.

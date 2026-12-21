@@ -59,6 +59,8 @@ mod runtime_selftest;
 mod runtime_stats;
 mod runtime_watch;
 mod runtime_zero;
+#[cfg(test)]
+mod upstream_projection_tests;
 mod users;
 // WEB runtime status and bounded controls remain separate from general API DTOs.
 mod web_runtime;

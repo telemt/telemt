@@ -3,6 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::config::ProxyConfig;
+use crate::transport::UpstreamRouteKind;
+use crate::transport::upstream::{
+    IpPreference, UpstreamApiItemSnapshot, UpstreamApiTelegramProbeSnapshot,
+};
 
 use super::ApiShared;
 
@@ -129,6 +133,45 @@ pub(super) struct RuntimeUpstreamQualityUpstreamData {
     pub(super) last_check_age_secs: u64,
     pub(super) effective_latency_ms: Option<f64>,
     pub(super) dc: Vec<RuntimeUpstreamQualityDcData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) telegram_probe: Option<UpstreamApiTelegramProbeSnapshot>,
+}
+
+impl From<UpstreamApiItemSnapshot> for RuntimeUpstreamQualityUpstreamData {
+    fn from(upstream: UpstreamApiItemSnapshot) -> Self {
+        Self {
+            upstream_id: upstream.upstream_id,
+            route_kind: match upstream.route_kind {
+                UpstreamRouteKind::Direct => "direct",
+                UpstreamRouteKind::Socks4 => "socks4",
+                UpstreamRouteKind::Socks5 => "socks5",
+                UpstreamRouteKind::Shadowsocks => "shadowsocks",
+            },
+            address: upstream.address,
+            weight: upstream.weight,
+            scopes: upstream.scopes,
+            healthy: upstream.healthy,
+            fails: upstream.fails,
+            last_check_age_secs: upstream.last_check_age_secs,
+            effective_latency_ms: upstream.effective_latency_ms,
+            dc: upstream
+                .dc
+                .into_iter()
+                .map(|dc| RuntimeUpstreamQualityDcData {
+                    dc: dc.dc,
+                    latency_ema_ms: dc.latency_ema_ms,
+                    ip_preference: match dc.ip_preference {
+                        IpPreference::Unknown => "unknown",
+                        IpPreference::PreferV6 => "prefer_v6",
+                        IpPreference::PreferV4 => "prefer_v4",
+                        IpPreference::BothWork => "both_work",
+                        IpPreference::Unavailable => "unavailable",
+                    },
+                })
+                .collect(),
+            telegram_probe: upstream.telegram_probe,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -332,39 +375,7 @@ pub(super) async fn build_runtime_upstream_quality_data(
             snapshot
                 .upstreams
                 .into_iter()
-                .map(|upstream| RuntimeUpstreamQualityUpstreamData {
-                    upstream_id: upstream.upstream_id,
-                    route_kind: match upstream.route_kind {
-                        crate::transport::UpstreamRouteKind::Direct => "direct",
-                        crate::transport::UpstreamRouteKind::Socks4 => "socks4",
-                        crate::transport::UpstreamRouteKind::Socks5 => "socks5",
-                        crate::transport::UpstreamRouteKind::Shadowsocks => "shadowsocks",
-                    },
-                    address: upstream.address,
-                    weight: upstream.weight,
-                    scopes: upstream.scopes,
-                    healthy: upstream.healthy,
-                    fails: upstream.fails,
-                    last_check_age_secs: upstream.last_check_age_secs,
-                    effective_latency_ms: upstream.effective_latency_ms,
-                    dc: upstream
-                        .dc
-                        .into_iter()
-                        .map(|dc| RuntimeUpstreamQualityDcData {
-                            dc: dc.dc,
-                            latency_ema_ms: dc.latency_ema_ms,
-                            ip_preference: match dc.ip_preference {
-                                crate::transport::upstream::IpPreference::Unknown => "unknown",
-                                crate::transport::upstream::IpPreference::PreferV6 => "prefer_v6",
-                                crate::transport::upstream::IpPreference::PreferV4 => "prefer_v4",
-                                crate::transport::upstream::IpPreference::BothWork => "both_work",
-                                crate::transport::upstream::IpPreference::Unavailable => {
-                                    "unavailable"
-                                }
-                            },
-                        })
-                        .collect(),
-                })
+                .map(RuntimeUpstreamQualityUpstreamData::from)
                 .collect(),
         ),
     }

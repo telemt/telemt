@@ -99,6 +99,16 @@ impl MeBindStaleMode {
     }
 }
 
+/// Periodic upstream reachability check mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamDcProbeMode {
+    #[default]
+    Connect,
+    Observe,
+    Telegram,
+}
+
 /// RST-on-close mode for accepted client sockets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]

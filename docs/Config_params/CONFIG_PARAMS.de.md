@@ -275,6 +275,9 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
 | [`tg_connect`](#tg_connect) | `u64` | `10` | `✘` |
 | [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) | `u32` | `5` | `✘` |
 | [`upstream_connect_failfast_hard_errors`](#upstream_connect_failfast_hard_errors) | `bool` | `false` | `✘` |
+| [`upstream_dc_probe`](#upstream_dc_probe) | `"connect"`, `"observe"` oder `"telegram"` | `"connect"` | `✘` |
+| [`upstream_dc_probe_interval_secs`](#upstream_dc_probe_interval_secs) | `u64` | `30` | `✘` |
+| [`upstream_dc_probe_timeout_ms`](#upstream_dc_probe_timeout_ms) | `u64` | `5000` | `✘` |
 | [`stun_iface_mismatch_ignore`](#stun_iface_mismatch_ignore) | `bool` | `false` | `✘` |
 | [`unknown_dc_log_path`](#unknown_dc_log_path) | `String` | `"unknown-dc.txt"` | `✘` |
 | [`unknown_dc_file_log_enabled`](#unknown_dc_file_log_enabled) | `bool` | `false` | `✘` |
@@ -1092,6 +1095,51 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     [general]
     upstream_connect_failfast_hard_errors = false
     ```
+
+## upstream_dc_probe
+
+  - Die MTProto-Modi `observe` und `telegram` setzen [`general.use_middle_proxy = false`](#use_middle_proxy) für Direct-DC-Routing voraus.
+  - `connect` (Standard) misst den Verbindungsaufbau. Bei SOCKS5 gehört die Antwort auf CONNECT dazu. Ein lokaler Proxy kann CONNECT bestätigen, bevor er Telegram erreicht.
+  - `observe` erfasst und meldet das Ergebnis der MTProto-Prüfung separat. Eine erfolgreich aufgebaute Verbindung zählt auch bei einer ausbleibenden oder ungültigen Antwort des DC.
+  - `telegram` berücksichtigt bei der Bewertung des Upstreams nur gültige Antworten. Nach [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) aufeinanderfolgenden fehlgeschlagenen Prüfzyklen gilt der Upstream als ausgefallen und bleibt bis zur Wiederherstellung von der Routenauswahl ausgeschlossen. Unter gesunden Routen werden jene mit einer bestätigten Antwort des gewünschten DC bevorzugt. Fehlt eine solche Antwort, gilt die reguläre Auswahl unter gesunden Routen.
+  - Im Modus `telegram` prüft Telemt bei einem DC mit `dc_overrides` nur die eingetragenen Adressen. Eine bestätigte Adresse kann innerhalb derselben DC-Gruppe Vorrang erhalten. `observe` behält die üblichen CONNECT-Ziele bei.
+  - Für SOCKS4- und SOCKS5-Upstreams mit gesetztem `scopes` bleibt die Hintergrundprüfung auf den üblichen CONNECT-Test beschränkt.
+  - Beim Start prüfen alle drei Modi, ob sich eine TCP-Verbindung öffnen lässt. In den MTProto-Modi startet der erste Prüfzyklus direkt danach im Hintergrund.
+  - Beide MTProto-Modi senden ein unverschlüsseltes `req_pq_multi` mit einer zufälligen Nonce als einzigem Parameter. Sie prüfen, ob `resPQ` dieselbe Nonce enthält. Die Identität des Servers erfordert eine separate Authentifizierung.
+  - **Beispiel**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    ```
+
+## upstream_dc_probe_interval_secs
+
+  - Der zulässige Bereich liegt zwischen 1 und 86400 Sekunden. Der Standardwert beträgt 30 Sekunden.
+  - Gilt für die periodischen Prüfungen in `observe` und `telegram`. Die Wartezeit beginnt nach dem Ende des vorherigen Zyklus. Die Zyklen laufen nacheinander.
+  - **Beispiel**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    upstream_dc_probe_interval_secs = 30
+    ```
+
+## upstream_dc_probe_timeout_ms
+
+  - Der zulässige Bereich liegt zwischen 1 und 60000 Millisekunden. Der Standardwert beträgt 5000 Millisekunden.
+  - Gilt für die periodischen Prüfungen in `observe` und `telegram`. Für jeden Endpunkt gilt ein gemeinsames Zeitlimit für den Verbindungsaufbau und die MTProto-Antwort.
+  - **Beispiel**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "telegram"
+    upstream_dc_probe_timeout_ms = 5000
+    ```
+
 ## stun_iface_mismatch_ignore
   - **Einschränkungen / Validierung**: `bool`.
   - **Beschreibung**: Kompatibilitätsflag für zukünftige Verwendung reserviert. Derzeit wird dieser Schlüssel geparst, aber nicht von der Runtime verwendet.

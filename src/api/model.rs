@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::patch::{Patch, patch_field};
 use crate::crypto::SecureRandom;
+use crate::transport::upstream::UpstreamApiTelegramProbeSnapshot;
 
 const MAX_USERNAME_LEN: usize = 64;
 
@@ -187,6 +188,8 @@ pub(super) struct UpstreamStatus {
     pub(super) last_check_age_secs: u64,
     pub(super) effective_latency_ms: Option<f64>,
     pub(super) dc: Vec<UpstreamDcStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) telegram_probe: Option<UpstreamApiTelegramProbeSnapshot>,
 }
 
 #[derive(Serialize, Clone)]

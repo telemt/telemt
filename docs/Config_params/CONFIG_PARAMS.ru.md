@@ -275,6 +275,9 @@
 | [`tg_connect`](#tg_connect) | `u64` | `10` | `✘` |
 | [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) | `u32` | `5` | `✘` |
 | [`upstream_connect_failfast_hard_errors`](#upstream_connect_failfast_hard_errors) | `bool` | `false` | `✘` |
+| [`upstream_dc_probe`](#upstream_dc_probe) | `"connect"`, `"observe"` или `"telegram"` | `"connect"` | `✘` |
+| [`upstream_dc_probe_interval_secs`](#upstream_dc_probe_interval_secs) | `u64` | `30` | `✘` |
+| [`upstream_dc_probe_timeout_ms`](#upstream_dc_probe_timeout_ms) | `u64` | `5000` | `✘` |
 | [`stun_iface_mismatch_ignore`](#stun_iface_mismatch_ignore) | `bool` | `false` | `✘` |
 | [`unknown_dc_log_path`](#unknown_dc_log_path) | `String` | `"unknown-dc.txt"` | `✘` |
 | [`unknown_dc_file_log_enabled`](#unknown_dc_file_log_enabled) | `bool` | `false` | `✘` |
@@ -1092,6 +1095,51 @@
     [general]
     upstream_connect_failfast_hard_errors = false
     ```
+
+## upstream_dc_probe
+
+  - Для режимов MTProto `observe` и `telegram` задайте [`general.use_middle_proxy = false`](#use_middle_proxy). Эта настройка включает маршрутизацию Direct-DC.
+  - `connect` (по умолчанию) измеряет время подключения. При использовании SOCKS5 замер включает ответ на CONNECT. Локальный прокси может подтвердить CONNECT ещё до связи с Telegram.
+  - `observe` отдельно измеряет и показывает результат MTProto-пробы. Успешное соединение засчитывается, даже если DC молчит или присылает некорректный ответ.
+  - `telegram` учитывает только корректные ответы при оценке состояния upstream. После [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) последовательных неудачных циклов upstream считается недоступным и исключается из выбора маршрута до восстановления. Среди здоровых маршрутов предпочтительны те, для которых подтверждён ответ нужного DC. При отсутствии такого ответа действует обычный выбор среди здоровых маршрутов.
+  - В `telegram` для DC с настроенными `dc_overrides` проверяются только указанные адреса. Подтверждённый адрес получает приоритет в пределах той же группы DC. В `observe` сохраняется обычный набор целей CONNECT.
+  - Для апстримов SOCKS4 и SOCKS5 с заданным `scopes` фоновые проверки ограничиваются обычной проверкой CONNECT.
+  - При запуске все три режима проверяют открытие TCP-соединения. В режимах MTProto первый цикл проб запускается в фоне сразу после старта.
+  - Оба режима MTProto отправляют незашифрованный `req_pq_multi` со случайным nonce как единственным параметром и проверяют `resPQ` с тем же nonce. Для подтверждения подлинности сервера нужна отдельная аутентификация.
+  - **Пример**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    ```
+
+## upstream_dc_probe_interval_secs
+
+  - Диапазон от 1 до 86400 секунд. Значение по умолчанию 30 секунд.
+  - Действует для периодических проверок `observe` и `telegram`. Отсчёт начинается после завершения предыдущего цикла, поэтому циклы идут последовательно.
+  - **Пример**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "observe"
+    upstream_dc_probe_interval_secs = 30
+    ```
+
+## upstream_dc_probe_timeout_ms
+
+  - Диапазон от 1 до 60000 миллисекунд. Значение по умолчанию 5000 миллисекунд.
+  - Действует для периодических проверок `observe` и `telegram`. Для каждого адреса один таймаут охватывает установку соединения и получение ответа MTProto.
+  - **Пример**
+
+    ```toml
+    [general]
+    use_middle_proxy = false
+    upstream_dc_probe = "telegram"
+    upstream_dc_probe_timeout_ms = 5000
+    ```
+
 ## stun_iface_mismatch_ignore
   - **Ограничения / валидация**: `bool`.
   - **Описание**: Флаг совместимости, зарезервированный для будущего использования. Сейчас этот параметр читается (парсится), но не используется средой выполнения.

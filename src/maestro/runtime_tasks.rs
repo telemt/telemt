@@ -111,15 +111,21 @@ pub(crate) async fn spawn_runtime_tasks(
     task_scope: RuntimeTaskScope,
     config_watcher_activation: Option<watch::Receiver<bool>>,
 ) -> RuntimeWatches {
+    upstream_manager.set_telegram_dc_families(decision_ipv4_dc, decision_ipv6_dc);
     let um_clone = upstream_manager.clone();
     let dc_overrides_for_health = config.dc_overrides.clone();
+    let health_activation = config_watcher_activation
+        .as_ref()
+        .filter(|_| upstream_manager.uses_mtproto_health_checks())
+        .cloned();
     task_scope.spawn(async move {
         um_clone
-            .run_health_checks(
+            .run_health_checks_after_activation(
                 prefer_ipv6,
                 decision_ipv4_dc,
                 decision_ipv6_dc,
                 dc_overrides_for_health,
+                health_activation,
             )
             .await;
     });

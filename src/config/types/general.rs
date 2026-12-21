@@ -272,6 +272,15 @@ pub struct GeneralConfig {
     /// Skip additional retries for hard non-transient upstream connect errors.
     #[serde(default = "default_upstream_connect_failfast_hard_errors")]
     pub upstream_connect_failfast_hard_errors: bool,
+    /// Reachability check mode for periodic upstream DC health checks.
+    #[serde(default)]
+    pub upstream_dc_probe: UpstreamDcProbeMode,
+    /// Wait in seconds after each periodic MTProto probe cycle.
+    #[serde(default = "default_upstream_dc_probe_interval_secs")]
+    pub upstream_dc_probe_interval_secs: u64,
+    /// Per-endpoint timeout in milliseconds for connecting and receiving the MTProto response.
+    #[serde(default = "default_upstream_dc_probe_timeout_ms")]
+    pub upstream_dc_probe_timeout_ms: u64,
     /// Ignore STUN/interface IP mismatch (keep using Middle Proxy even if NAT detected).
     #[serde(default)]
     pub stun_iface_mismatch_ignore: bool,

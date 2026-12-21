@@ -304,6 +304,7 @@ impl RuntimeGeneration {
     /// Closes admission while preserving already registered sessions.
     pub(crate) fn stop_accepting_sessions(&self) {
         self.session_admission.close();
+        self.upstream_manager.stop_mtproto_health_checks();
     }
 
     /// Waits for registered sessions and cancels them when the deadline expires.
@@ -382,16 +383,19 @@ pub(crate) fn test_runtime_generation_with_admission(
 ) -> Arc<RuntimeGeneration> {
     let (config_tx, config_rx) = watch::channel(Arc::new(config.clone().with_publication_epoch()));
     let stats = Arc::new(Stats::new());
-    let upstream_manager = Arc::new(UpstreamManager::new(
-        config.upstreams,
-        config.general.upstream_connect_retry_attempts,
-        config.general.upstream_connect_retry_backoff_ms,
-        config.general.upstream_connect_budget_ms,
-        config.general.tg_connect,
-        config.general.upstream_unhealthy_fail_threshold,
-        config.general.upstream_connect_failfast_hard_errors,
-        stats.clone(),
-    ));
+    let upstream_manager = Arc::new(
+        UpstreamManager::new(
+            config.upstreams,
+            config.general.upstream_connect_retry_attempts,
+            config.general.upstream_connect_retry_backoff_ms,
+            config.general.upstream_connect_budget_ms,
+            config.general.tg_connect,
+            config.general.upstream_unhealthy_fail_threshold,
+            config.general.upstream_connect_failfast_hard_errors,
+            stats.clone(),
+        )
+        .with_dc_probe(&config.general, &config.dc_overrides),
+    );
     let _config_tx = config_tx;
     RuntimeGeneration::new(
         id,

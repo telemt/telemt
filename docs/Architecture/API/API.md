@@ -1210,18 +1210,88 @@ With no pending generation, `pending_map_current` is `null`. When it is `false`,
 | `address` | `string` | Upstream address (`direct` literal for direct route kind, `host:port` only for proxied upstreams). |
 | `weight` | `u16` | Selection weight. |
 | `scopes` | `string` | Configured scope selector. |
-| `healthy` | `bool` | Current health flag. |
-| `fails` | `u32` | Consecutive fail counter. |
+| `healthy` | `bool` | Current health flag. See [Telegram DC probe snapshots](#telegram-dc-probe-snapshots). |
+| `fails` | `u32` | CONNECT failure streak, or the larger of the CONNECT and probe cycle failure streaks for a published `telegram` snapshot. |
 | `last_check_age_secs` | `u64` | Seconds since last health update. |
-| `effective_latency_ms` | `f64?` | Effective latency score used by selector. |
+| `effective_latency_ms` | `f64?` | CONNECT latency score, or the mean successful MTProto response time for a published `telegram` snapshot. |
 | `dc` | `RuntimeUpstreamQualityDcData[]` | Per-DC runtime rows. |
+| `telegram_probe` | [`UpstreamApiTelegramProbeSnapshot?`](#telegram-dc-probe-snapshots) | Latest MTProto probe snapshot when available. |
 
 #### `RuntimeUpstreamQualityDcData`
 | Field | Type | Description |
 | --- | --- | --- |
 | `dc` | `i16` | Telegram DC id. |
-| `latency_ema_ms` | `f64?` | Per-DC latency EMA. |
+| `latency_ema_ms` | `f64?` | Per-DC CONNECT latency EMA in milliseconds. |
 | `ip_preference` | `string` | `unknown`, `prefer_v4`, `prefer_v6`, `both_work`, `unavailable`. |
+
+### Telegram DC probe snapshots
+
+`/v1/stats/upstreams` and `/v1/runtime/upstream_quality` (also
+`/v1/runtime/upstream-quality`) report `telegram_probe` after the first completed
+`observe` or `telegram` cycle for a checked upstream. The field is omitted in
+`connect` mode, before the first completed cycle, and for scoped upstreams
+that the health checker skips. SOCKS4 and SOCKS5 upstreams with `scopes` set
+also omit this field. If included in a background cycle, they use the existing
+CONNECT check.
+
+The MTProto checks use dedicated background connections in Direct-DC mode
+(`general.use_middle_proxy = false`). Each upstream publishes its checked DCs
+together and replaces the previous snapshot. The checker visits DC groups
+sequentially and tries endpoints in the configured IPv4/IPv6 preference and
+fallback order. The endpoint deadline covers connection setup and the probe
+response together. The interval starts after the full cycle finishes, so the
+time to exclude a route depends on both cycle duration and the configured
+interval. With `telegram`, a DC with address overrides uses its explicit targets
+for the probe. A valid response can give an endpoint priority within that same
+DC group. `observe` keeps the usual CONNECT targets.
+
+In `observe` mode, a successful connection counts toward health and selection
+regardless of the MTProto response. With a published `telegram` snapshot,
+`healthy` requires CONNECT health and a probe failure streak below
+`general.upstream_unhealthy_fail_threshold`. A successful probe cycle needs
+valid responses from at least three DC groups, or from all groups when the
+check has fewer than three. It resets the probe failure streak. An excluded
+route with a published `telegram` snapshot needs a successful probe cycle to
+rejoin DC selection. `fails` is the maximum of the current CONNECT and probe
+failure streaks. This value can fall below the threshold while the route is
+still excluded.
+
+For a published `telegram` snapshot, `effective_latency_ms` averages successful
+`response_ms` values in that snapshot and is `null` when it contains no
+successes. Selection for a target DC prefers healthy routes that confirmed a
+response for that DC. It uses the response time for the target DC when available
+and the snapshot mean otherwise. When no healthy route has a confirmed
+response, selection uses the usual weights among healthy routes.
+
+#### `UpstreamApiTelegramProbeSnapshot`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `mode` | `string` | `observe` or `telegram`. |
+| `last_check_age_secs` | `u64` | Seconds since this upstream's latest completed probe cycle. |
+| `dc` | `UpstreamApiTelegramDcSnapshot[]` | Latest result for each checked DC, ordered by DC ID. |
+
+#### `UpstreamApiTelegramDcSnapshot`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `dc` | `i16` | Original Telegram DC ID, including overrides such as `203`. |
+| `status` | `string` | Outcome of the retained endpoint attempt. |
+| `connect_ms` | `f64?` | Milliseconds from the start of the attempt to an established connection, or `null` if connection setup failed. |
+| `response_ms` | `f64?` | Milliseconds from the same start to a valid response, including connection setup. `null` on failure. |
+
+For a DC with no successful endpoint, the snapshot retains one attempt and
+prefers an attempt that established a connection. A failure after connection setup therefore
+keeps `connect_ms` and reports `response_ms: null`.
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | Valid probe response with the matching nonce. |
+| `timeout` | Connection setup or the probe timed out. |
+| `invalid_response` | The reply failed MTProto response validation. |
+| `connect_error` | Connection setup failed or the DC had no endpoint in an enabled address family. |
+| `io_error` | Probe I/O failed, including EOF. |
+| `internal_error` | Unexpected local probe error. |
 
 ### `RuntimeNatStunData`
 | Field | Type | Description |
@@ -1525,17 +1595,18 @@ JA3 follows the Salesforce ClientHello field order. JA4 follows the FoxIO TLS-cl
 | `address` | `string` | Upstream address (`direct` for direct route kind, `host:port` for Shadowsocks). Authentication fields are intentionally omitted. |
 | `weight` | `u16` | Selection weight. |
 | `scopes` | `string` | Configured scope selector string. |
-| `healthy` | `bool` | Current health flag. |
-| `fails` | `u32` | Consecutive fail counter. |
+| `healthy` | `bool` | Current health flag. See [Telegram DC probe snapshots](#telegram-dc-probe-snapshots). |
+| `fails` | `u32` | CONNECT failure streak, or the larger of the CONNECT and probe cycle failure streaks for a published `telegram` snapshot. |
 | `last_check_age_secs` | `u64` | Seconds since the last health-check update. |
-| `effective_latency_ms` | `f64?` | Effective upstream latency used by selector. |
+| `effective_latency_ms` | `f64?` | CONNECT latency score, or the mean successful MTProto response time for a published `telegram` snapshot. |
 | `dc` | `UpstreamDcStatus[]` | Per-DC latency/IP preference snapshot. |
+| `telegram_probe` | [`UpstreamApiTelegramProbeSnapshot?`](#telegram-dc-probe-snapshots) | Latest MTProto probe snapshot when available. |
 
 #### `UpstreamDcStatus`
 | Field | Type | Description |
 | --- | --- | --- |
 | `dc` | `i16` | Telegram DC id. |
-| `latency_ema_ms` | `f64?` | Per-DC latency EMA value. |
+| `latency_ema_ms` | `f64?` | Per-DC CONNECT latency EMA in milliseconds. |
 | `ip_preference` | `string` | Per-DC IP family preference: `unknown`, `prefer_v4`, `prefer_v6`, `both_work`, `unavailable`. |
 
 #### `ZeroMiddleProxyData`

@@ -47,7 +47,7 @@ impl UpstreamManager {
                     );
                     let mut guard = self.upstreams.write().await;
                     if let Some(u) = guard.get_mut(idx) {
-                        if !u.healthy {
+                        if !u.healthy && u.telegram_health().is_none() {
                             debug!(rtt_ms = format!("{:.1}", rtt_ms), "Upstream recovered");
                         }
                         if attempt > 1 {
@@ -61,7 +61,9 @@ impl UpstreamManager {
                         u.healthy = true;
                         u.fails = 0;
 
-                        if let Some(di) = dc_idx.and_then(UpstreamState::dc_array_idx) {
+                        if let Some(di) =
+                            dc_idx.and_then(|dc| self.connect_latency_index(&u.config, dc))
+                        {
                             u.dc_latency[di].update(rtt_ms);
                         }
                     }
@@ -128,11 +130,17 @@ impl UpstreamManager {
             );
             if u.fails >= self.unhealthy_fail_threshold {
                 u.healthy = false;
-                warn!(
-                    fails = u.fails,
-                    threshold = self.unhealthy_fail_threshold,
-                    "Upstream marked unhealthy"
-                );
+                if let Some(window) = &mut u.telegram_probe
+                    && window.mode == UpstreamDcProbeMode::Telegram
+                {
+                    window.requires_probe_recovery = true;
+                } else {
+                    warn!(
+                        fails = u.fails,
+                        threshold = self.unhealthy_fail_threshold,
+                        "Upstream marked unhealthy"
+                    );
+                }
             }
         }
         Err(error)
@@ -358,7 +366,7 @@ impl UpstreamManager {
                         .await?
                 };
 
-                debug!(config = ?config, "Socks5 connection");
+                debug!(upstream_id, "Socks5 connection");
                 // replace socks user:pass with config.selected_scope, if set
                 let scope: Option<&str> =
                     Some(config.selected_scope.as_str()).filter(|s| !s.is_empty());

@@ -8,17 +8,18 @@ use rand::RngExt;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-use crate::config::{UpstreamConfig, UpstreamType};
+use crate::config::{GeneralConfig, UpstreamConfig, UpstreamDcProbeMode, UpstreamType};
 use crate::error::{ProxyError, Result};
 use crate::network::dns_overrides::{GenerationDnsResolver, split_host_port};
 use crate::protocol::constants::{TG_DATACENTER_PORT, TG_DATACENTERS_V4, TG_DATACENTERS_V6};
@@ -92,12 +93,56 @@ pub enum IpPreference {
 
 // ============= Upstream State =============
 
+struct TelegramProbeWindow {
+    mode: UpstreamDcProbeMode,
+    /// Ordered by the original DC ID for lookups on the selection path.
+    dc: Vec<UpstreamApiTelegramDcSnapshot>,
+    /// Exact successful endpoints for Telegram routing, in DC order.
+    confirmed_endpoints: Vec<(i16, SocketAddr)>,
+    ipv4_enabled: bool,
+    ipv6_enabled: bool,
+    mean_response_ms: Option<f64>,
+    failed_cycles: u32,
+    /// CONNECT recovery alone does not restore DC eligibility after exclusion.
+    requires_probe_recovery: bool,
+}
+
+impl TelegramProbeWindow {
+    fn response_ms(&self, dc_idx: i16) -> Option<f64> {
+        let idx = self
+            .dc
+            .binary_search_by_key(&dc_idx, |probe| probe.dc)
+            .ok()?;
+        self.dc[idx].response_ms
+    }
+
+    fn confirmed_endpoint(&self, dc_idx: i16) -> Option<SocketAddr> {
+        let idx = self
+            .confirmed_endpoints
+            .binary_search_by_key(&dc_idx, |(dc, _)| *dc)
+            .ok()?;
+        Some(self.confirmed_endpoints[idx].1)
+    }
+}
+
+impl std::fmt::Debug for TelegramProbeWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramProbeWindow")
+            .field("mode", &self.mode)
+            .field("dc", &self.dc)
+            .field("mean_response_ms", &self.mean_response_ms)
+            .field("failed_cycles", &self.failed_cycles)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 struct UpstreamState {
     config: UpstreamConfig,
     healthy: bool,
     fails: u32,
     last_check: std::time::Instant,
+    telegram_probe: Option<TelegramProbeWindow>,
     /// Per-DC latency EMA (index 0 = DC1, index 4 = DC5)
     dc_latency: [LatencyEma; NUM_DCS],
     /// Per-DC IP version preference (learned from connectivity tests)
@@ -113,6 +158,7 @@ impl UpstreamState {
             healthy: true,
             fails: 0,
             last_check: std::time::Instant::now(),
+            telegram_probe: None,
             dc_latency: [LatencyEma::new(0.3); NUM_DCS],
             dc_ip_pref: [IpPreference::Unknown; NUM_DCS],
             bind_rr: Arc::new(AtomicUsize::new(0)),
@@ -131,6 +177,28 @@ impl UpstreamState {
             // Unknown DC → default cluster (DC 2, index 1)
             Some(1)
         }
+    }
+
+    fn dc_preference(&self, dc: i16) -> IpPreference {
+        Self::dc_array_idx(dc).map_or(IpPreference::Unknown, |idx| self.dc_ip_pref[idx])
+    }
+
+    fn telegram_health(&self) -> Option<&TelegramProbeWindow> {
+        self.telegram_probe
+            .as_ref()
+            .filter(|window| window.mode == UpstreamDcProbeMode::Telegram)
+    }
+
+    fn dc_health(&self, fail_threshold: u32) -> (bool, u32) {
+        self.telegram_health()
+            .map_or((self.healthy, self.fails), |window| {
+                (
+                    self.healthy
+                        && !window.requires_probe_recovery
+                        && window.failed_cycles < fail_threshold,
+                    self.fails.max(window.failed_cycles),
+                )
+            })
     }
 
     /// Get latency for a specific DC, falling back to average across all known DCs
@@ -268,6 +336,33 @@ pub struct UpstreamApiItemSnapshot {
     pub last_check_age_secs: u64,
     pub effective_latency_ms: Option<f64>,
     pub dc: Vec<UpstreamApiDcSnapshot>,
+    pub telegram_probe: Option<UpstreamApiTelegramProbeSnapshot>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpstreamApiTelegramProbeSnapshot {
+    pub mode: UpstreamDcProbeMode,
+    pub last_check_age_secs: u64,
+    pub dc: Vec<UpstreamApiTelegramDcSnapshot>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpstreamApiTelegramDcSnapshot {
+    pub dc: i16,
+    pub status: TelegramProbeStatus,
+    pub connect_ms: Option<f64>,
+    pub response_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TelegramProbeStatus {
+    Ok,
+    Timeout,
+    InvalidResponse,
+    ConnectError,
+    IoError,
+    InternalError,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -319,16 +414,28 @@ struct HealthCheckGroup {
     v6_endpoints: Vec<SocketAddr>,
 }
 
+#[derive(Clone)]
+struct DcProbePolicy {
+    mode: UpstreamDcProbeMode,
+    interval: Duration,
+    timeout: Duration,
+    cancel: CancellationToken,
+    dc_overrides: Arc<HashMap<i16, Vec<SocketAddr>>>,
+    runtime_dc_families: Arc<OnceLock<(bool, bool)>>,
+}
+
 // ============= Upstream Manager =============
 
 #[derive(Clone)]
 pub struct UpstreamManager {
     upstreams: Arc<RwLock<Vec<UpstreamState>>>,
+    has_unscoped: bool,
     connect_retry_attempts: u32,
     connect_retry_backoff: Duration,
     connect_budget: Duration,
     /// Per-attempt TCP connect timeout to Telegram DC (`[general] tg_connect`, seconds).
     tg_connect_timeout_secs: u64,
+    dc_probe: Option<DcProbePolicy>,
     unhealthy_fail_threshold: u32,
     connect_failfast_hard_errors: bool,
     no_upstreams_warn_epoch_ms: Arc<AtomicU64>,
@@ -345,6 +452,10 @@ mod nat_contexts;
 mod selection;
 // Direct and proxied connection establishment.
 mod connect;
+// Plaintext MTProto reachability probe for Telegram DCs.
+mod telegram_probe;
+// Target groups and routing based on confirmed Telegram replies.
+mod telegram_targets;
 // Startup Telegram DC connectivity probes.
 mod startup_probe;
 // Periodic upstream health checks.

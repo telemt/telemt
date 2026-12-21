@@ -81,6 +81,25 @@ pub(super) fn validate(config: &mut ProxyConfig) -> Result<()> {
         ));
     }
 
+    if !(1..=86_400).contains(&config.general.upstream_dc_probe_interval_secs) {
+        return Err(ProxyError::Config(
+            "general.upstream_dc_probe_interval_secs must be within [1, 86400]".to_string(),
+        ));
+    }
+    if !(1..=60_000).contains(&config.general.upstream_dc_probe_timeout_ms) {
+        return Err(ProxyError::Config(
+            "general.upstream_dc_probe_timeout_ms must be within [1, 60000]".to_string(),
+        ));
+    }
+    if config.general.use_middle_proxy
+        && config.general.upstream_dc_probe != UpstreamDcProbeMode::Connect
+    {
+        return Err(ProxyError::Config(
+            "general.upstream_dc_probe modes observe and telegram require general.use_middle_proxy = false"
+                .to_string(),
+        ));
+    }
+
     if config.general.rpc_proxy_req_every != 0
         && !(10..=300).contains(&config.general.rpc_proxy_req_every)
     {

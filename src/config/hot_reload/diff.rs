@@ -220,6 +220,10 @@ pub(super) fn warn_non_hot_changes(old: &ProxyConfig, new: &ProxyConfig, non_hot
             != new.general.upstream_unhealthy_fail_threshold
         || old.general.upstream_connect_failfast_hard_errors
             != new.general.upstream_connect_failfast_hard_errors
+        || old.general.upstream_dc_probe != new.general.upstream_dc_probe
+        || old.general.upstream_dc_probe_interval_secs
+            != new.general.upstream_dc_probe_interval_secs
+        || old.general.upstream_dc_probe_timeout_ms != new.general.upstream_dc_probe_timeout_ms
         || old.general.rpc_proxy_req_every != new.general.rpc_proxy_req_every
     {
         warned = true;
