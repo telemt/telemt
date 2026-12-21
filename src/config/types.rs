@@ -44,7 +44,7 @@ pub use logging::{LogLevel, LogRotation, LoggingConfig, LoggingDestination};
 pub use network::{NetworkConfig, ProxyModes, UpstreamConfig, UpstreamType};
 pub use policies::{
     MeBindStaleMode, MeFloorMode, MeRouteNoWriterMode, MeSocksKdfPolicy, MeTelemetryLevel,
-    MeWriterPickMode, RstOnCloseMode, TelemetryConfig, UserMaxUniqueIpsMode,
+    MeWriterPickMode, RstOnCloseMode, TelemetryConfig, UpstreamDcProbeMode, UserMaxUniqueIpsMode,
 };
 pub use quota_period::UserQuotaPeriod;
 #[allow(unused_imports)]

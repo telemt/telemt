@@ -56,6 +56,14 @@ pub(crate) fn default_upstream_connect_failfast_hard_errors() -> bool {
     false
 }
 
+pub(crate) fn default_upstream_dc_probe_interval_secs() -> u64 {
+    30
+}
+
+pub(crate) fn default_upstream_dc_probe_timeout_ms() -> u64 {
+    5000
+}
+
 pub(crate) fn default_rpc_proxy_req_every() -> u64 {
     0
 }
