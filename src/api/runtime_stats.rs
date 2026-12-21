@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config::ApiConfig;
 use crate::stats::Stats;
 use crate::transport::UpstreamRouteKind;
-use crate::transport::upstream::IpPreference;
+use crate::transport::upstream::{IpPreference, UpstreamApiItemSnapshot};
 
 use super::ApiShared;
 use super::model::{
@@ -234,7 +234,22 @@ pub(super) fn build_upstreams_data(shared: &ApiShared, api_cfg: &ApiConfig) -> U
     let upstreams = snapshot
         .upstreams
         .into_iter()
-        .map(|upstream| UpstreamStatus {
+        .map(UpstreamStatus::from)
+        .collect();
+
+    UpstreamsData {
+        enabled: true,
+        reason: None,
+        generated_at_epoch_secs,
+        zero,
+        summary: Some(summary),
+        upstreams: Some(upstreams),
+    }
+}
+
+impl From<UpstreamApiItemSnapshot> for UpstreamStatus {
+    fn from(upstream: UpstreamApiItemSnapshot) -> Self {
+        Self {
             upstream_id: upstream.upstream_id,
             route_kind: map_route_kind(upstream.route_kind),
             address: upstream.address,
@@ -253,16 +268,8 @@ pub(super) fn build_upstreams_data(shared: &ApiShared, api_cfg: &ApiConfig) -> U
                     ip_preference: map_ip_preference(dc.ip_preference),
                 })
                 .collect(),
-        })
-        .collect();
-
-    UpstreamsData {
-        enabled: true,
-        reason: None,
-        generated_at_epoch_secs,
-        zero,
-        summary: Some(summary),
-        upstreams: Some(upstreams),
+            telegram_probe: upstream.telegram_probe,
+        }
     }
 }
 
