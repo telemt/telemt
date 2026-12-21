@@ -61,7 +61,13 @@ impl UpstreamManager {
                         u.healthy = true;
                         u.fails = 0;
 
-                        if let Some(di) = dc_idx.and_then(|dc| self.connect_latency_index(dc)) {
+                        if let Some(di) = dc_idx.and_then(|dc| {
+                            if u.telegram_health().is_none() {
+                                UpstreamState::dc_array_idx(dc)
+                            } else {
+                                self.connect_latency_index(dc)
+                            }
+                        }) {
                             u.dc_latency[di].update(rtt_ms);
                         }
                     }

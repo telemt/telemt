@@ -274,8 +274,10 @@ async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() 
 
     // A connection already selected when the cycle failed can still succeed.
     complete_client_connect(&manager, &listener, &upstream, ConnectOnly).await;
-    assert!(!first_upstream(&manager).healthy);
-    assert_eq!(first_upstream(&manager).fails, 2);
+    let item = first_upstream(&manager);
+    assert!(!item.healthy);
+    assert_eq!(item.fails, 2);
+    assert_eq!(item.dc[1].latency_ema_ms, old_dc2_ema);
     assert_eq!(manager.select_upstream(None, None).await, Some(0));
 
     let scoped = manager.try_api_snapshot().unwrap().upstreams.remove(1);
@@ -299,6 +301,29 @@ async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() 
     assert_eq!(item.fails, 2);
     assert!(item.effective_latency_ms.is_some());
     assert_eq!(manager.select_upstream(Some(203), None).await, None);
+}
+
+#[tokio::test]
+async fn unprobed_scoped_client_connect_preserves_legacy_dc_latency() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let scoped = socks_upstream(&listener, 1, "edge");
+    let manager = manager(
+        vec![scoped.clone(), socks_upstream(&listener, 1, "")],
+        &policy(UpstreamDcProbeMode::Telegram, 1000, 2),
+    );
+    cycle(&manager, &listener, &[group(2)], &[Reply::Valid]).await;
+
+    let before = manager.try_api_snapshot().unwrap();
+    assert!(before.upstreams[1].telegram_probe.is_some());
+    assert!(before.upstreams[0].telegram_probe.is_none());
+    assert_eq!(before.upstreams[0].dc[1].latency_ema_ms, None);
+    assert_eq!(before.upstreams[0].effective_latency_ms, None);
+
+    complete_client_connect(&manager, &listener, &scoped, Reply::ConnectOnly).await;
+    let current = first_upstream(&manager);
+    assert!(current.telegram_probe.is_none());
+    assert!(current.dc[1].latency_ema_ms.is_some());
+    assert_eq!(current.effective_latency_ms, current.dc[1].latency_ema_ms);
 }
 
 async fn complete_client_connect(
