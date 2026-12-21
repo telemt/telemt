@@ -345,6 +345,8 @@ mod nat_contexts;
 mod selection;
 // Direct and proxied connection establishment.
 mod connect;
+// Plaintext MTProto reachability probe for Telegram DCs.
+mod telegram_probe;
 // Startup Telegram DC connectivity probes.
 mod startup_probe;
 // Periodic upstream health checks.
