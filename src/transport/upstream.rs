@@ -93,20 +93,44 @@ pub enum IpPreference {
 
 // ============= Upstream State =============
 
-#[derive(Debug)]
 struct TelegramProbeWindow {
     mode: UpstreamDcProbeMode,
     /// Ordered by the original DC ID for lookups on the selection path.
     dc: Vec<UpstreamApiTelegramDcSnapshot>,
+    /// Exact successful endpoints for Telegram routing, in DC order.
+    confirmed_endpoints: Vec<(i16, SocketAddr)>,
+    ipv4_enabled: bool,
+    ipv6_enabled: bool,
     mean_response_ms: Option<f64>,
     failed_cycles: u32,
 }
 
 impl TelegramProbeWindow {
     fn response_ms(&self, dc_idx: i16) -> Option<f64> {
-        let dc = dc_idx.checked_abs()?;
-        let idx = self.dc.binary_search_by_key(&dc, |probe| probe.dc).ok()?;
+        let idx = self
+            .dc
+            .binary_search_by_key(&dc_idx, |probe| probe.dc)
+            .ok()?;
         self.dc[idx].response_ms
+    }
+
+    fn confirmed_endpoint(&self, dc_idx: i16) -> Option<SocketAddr> {
+        let idx = self
+            .confirmed_endpoints
+            .binary_search_by_key(&dc_idx, |(dc, _)| *dc)
+            .ok()?;
+        Some(self.confirmed_endpoints[idx].1)
+    }
+}
+
+impl std::fmt::Debug for TelegramProbeWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramProbeWindow")
+            .field("mode", &self.mode)
+            .field("dc", &self.dc)
+            .field("mean_response_ms", &self.mean_response_ms)
+            .field("failed_cycles", &self.failed_cycles)
+            .finish_non_exhaustive()
     }
 }
 
@@ -388,6 +412,7 @@ struct DcProbePolicy {
     interval: Duration,
     timeout: Duration,
     cancel: CancellationToken,
+    dc_overrides: Arc<HashMap<i16, Vec<SocketAddr>>>,
 }
 
 // ============= Upstream Manager =============
@@ -419,6 +444,8 @@ mod selection;
 mod connect;
 // Plaintext MTProto reachability probe for Telegram DCs.
 mod telegram_probe;
+// Target groups and routing based on confirmed Telegram replies.
+mod telegram_targets;
 // Startup Telegram DC connectivity probes.
 mod startup_probe;
 // Periodic upstream health checks.

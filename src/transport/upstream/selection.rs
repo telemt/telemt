@@ -39,11 +39,8 @@ impl UpstreamManager {
             return None;
         }
 
-        let telegram_dc = dc_idx.filter(|_| {
-            self.dc_probe
-                .as_ref()
-                .is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram)
-        });
+        let telegram_dc = dc_idx.filter(|_| self.telegram_policy().is_some());
+        let response_dc = telegram_dc.and_then(|dc| self.telegram_policy()?.response_group(dc));
         let mut healthy: Vec<usize> = filtered_upstreams
             .iter()
             .copied()
@@ -73,7 +70,7 @@ impl UpstreamManager {
             return Some(filtered_upstreams[rand::rng().random_range(0..filtered_upstreams.len())]);
         }
 
-        if let Some(dc) = telegram_dc.filter(|_| healthy.len() > 1) {
+        if let Some(dc) = response_dc.filter(|_| healthy.len() > 1) {
             let confirmed = |&i: &usize| {
                 upstreams[i]
                     .telegram_health()
@@ -94,10 +91,12 @@ impl UpstreamManager {
             .map(|&i| {
                 let upstream = &upstreams[i];
                 let base = upstream.config.weight as f64;
-                let latency = if let Some(dc) = telegram_dc
+                let latency = if telegram_dc.is_some()
                     && let Some(window) = upstream.telegram_health()
                 {
-                    window.response_ms(dc).or(window.mean_response_ms)
+                    response_dc
+                        .and_then(|dc| window.response_ms(dc))
+                        .or(window.mean_response_ms)
                 } else {
                     upstream.effective_latency(dc_idx)
                 };
@@ -146,29 +145,19 @@ impl UpstreamManager {
             .await
             .ok_or_else(|| ProxyError::Config("No upstreams available".to_string()))?;
 
-        let (mut upstream, bind_rr, dc_preference) = {
+        let (mut upstream, bind_rr, target) = {
             let guard = self.upstreams.read().await;
             let state = &guard[idx];
-            let dc_preference = dc_idx
-                .and_then(UpstreamState::dc_array_idx)
-                .map(|dc_array_idx| state.dc_ip_pref[dc_array_idx])
-                .unwrap_or(IpPreference::Unknown);
             (
                 state.config.clone(),
                 Some(state.bind_rr.clone()),
-                dc_preference,
+                self.resolve_selected_dc_target(target, dc_idx, state)?,
             )
         };
 
         if let Some(s) = scope {
             upstream.selected_scope = s.to_string();
         }
-
-        let target = if dc_idx.is_some() {
-            Self::resolve_runtime_dc_target(target, dc_idx, &upstream, dc_preference)?
-        } else {
-            target
-        };
 
         let (stream, _) = self
             .connect_selected_upstream(idx, upstream, target, dc_idx, bind_rr)
@@ -188,17 +177,13 @@ impl UpstreamManager {
             .await
             .ok_or_else(|| ProxyError::Config("No upstreams available".to_string()))?;
 
-        let (mut upstream, bind_rr, dc_preference) = {
+        let (mut upstream, bind_rr, target) = {
             let guard = self.upstreams.read().await;
             let state = &guard[idx];
-            let dc_preference = dc_idx
-                .and_then(UpstreamState::dc_array_idx)
-                .map(|dc_array_idx| state.dc_ip_pref[dc_array_idx])
-                .unwrap_or(IpPreference::Unknown);
             (
                 state.config.clone(),
                 Some(state.bind_rr.clone()),
-                dc_preference,
+                self.resolve_selected_dc_target(target, dc_idx, state)?,
             )
         };
 
@@ -206,12 +191,6 @@ impl UpstreamManager {
         if let Some(s) = scope {
             upstream.selected_scope = s.to_string();
         }
-
-        let target = if dc_idx.is_some() {
-            Self::resolve_runtime_dc_target(target, dc_idx, &upstream, dc_preference)?
-        } else {
-            target
-        };
 
         let (stream, egress) = self
             .connect_selected_upstream(idx, upstream, target, dc_idx, bind_rr)

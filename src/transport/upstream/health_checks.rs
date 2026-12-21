@@ -59,9 +59,12 @@ impl UpstreamManager {
             health_ipv6_enabled,
             &dc_overrides,
         );
+        let telegram_groups = self
+            .telegram_policy()
+            .map(|policy| policy.telegram_health_groups(&groups));
         let mut endpoint_rotation = EndpointRotation::new();
 
-        if groups.is_empty() {
+        if groups.is_empty() && telegram_groups.as_ref().is_none_or(Vec::is_empty) {
             warn!("No DC groups available for upstream health-checks");
         }
 
@@ -77,6 +80,7 @@ impl UpstreamManager {
         loop {
             self.check_health_cycle(
                 &groups,
+                telegram_groups.as_deref(),
                 prefer_ipv6,
                 ipv4_enabled,
                 ipv6_enabled,
@@ -101,13 +105,13 @@ impl UpstreamManager {
     async fn check_health_cycle(
         &self,
         groups: &[HealthCheckGroup],
+        telegram_groups: Option<&[HealthCheckGroup]>,
         prefer_ipv6: bool,
         ipv4_enabled: bool,
         ipv6_enabled: bool,
         endpoint_rotation: &mut EndpointRotation,
     ) {
-        let required_healthy_groups = Self::required_healthy_group_count(groups.len());
-        if required_healthy_groups == 0 {
+        if groups.is_empty() && telegram_groups.is_none_or(<[_]>::is_empty) {
             return;
         }
         let target_upstreams: Vec<usize> = {
@@ -137,11 +141,21 @@ impl UpstreamManager {
             let probe_policy = self.health_probe_policy(&config);
             let require_response =
                 probe_policy.is_some_and(|policy| policy.mode == UpstreamDcProbeMode::Telegram);
+            let groups = if require_response {
+                telegram_groups.unwrap_or(groups)
+            } else {
+                groups
+            };
+            let required_healthy_groups = Self::required_healthy_group_count(groups.len());
+            if required_healthy_groups == 0 {
+                continue;
+            }
 
             let mut connected_groups = 0usize;
             let mut responding_groups = 0usize;
             let mut response_ms_sum = 0.0;
             let mut latency_updates = Vec::new();
+            let mut confirmed_endpoints = Vec::new();
             // The group builder orders entries by DC ID, which also orders this snapshot.
             let mut results =
                 probe_policy.map(|policy| (policy.mode, Vec::with_capacity(groups.len())));
@@ -190,6 +204,9 @@ impl UpstreamManager {
                         };
                         if group_ok {
                             endpoint_rotation.insert(rotation_key, (idx + 1) % len);
+                            if require_response {
+                                confirmed_endpoints.push((group.dc_idx, filtered_endpoints[idx]));
+                            }
                             best = Some(attempt);
                             break 'families;
                         }
@@ -222,6 +239,13 @@ impl UpstreamManager {
                     if let Some((_, dc)) = &mut results {
                         dc.push(attempt);
                     }
+                } else if require_response && let Some((_, dc)) = &mut results {
+                    dc.push(UpstreamApiTelegramDcSnapshot {
+                        dc: group.dc_idx,
+                        status: TelegramProbeStatus::ConnectError,
+                        connect_ms: None,
+                        response_ms: None,
+                    });
                 }
             }
 
@@ -297,6 +321,9 @@ impl UpstreamManager {
                 u.telegram_probe = Some(TelegramProbeWindow {
                     mode,
                     dc,
+                    confirmed_endpoints,
+                    ipv4_enabled: upstream_ipv4_enabled,
+                    ipv6_enabled: upstream_ipv6_enabled,
                     mean_response_ms: (responding_groups != 0)
                         .then(|| response_ms_sum / responding_groups as f64),
                     failed_cycles,

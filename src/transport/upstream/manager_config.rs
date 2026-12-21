@@ -49,7 +49,11 @@ impl UpstreamManager {
         Ok(self)
     }
 
-    pub(crate) fn with_dc_probe(mut self, general: &GeneralConfig) -> Self {
+    pub(crate) fn with_dc_probe(
+        mut self,
+        general: &GeneralConfig,
+        dc_overrides: &HashMap<String, Vec<String>>,
+    ) -> Self {
         self.dc_probe = (!general.use_middle_proxy
             && general.upstream_dc_probe != UpstreamDcProbeMode::Connect)
             .then(|| DcProbePolicy {
@@ -57,6 +61,13 @@ impl UpstreamManager {
                 interval: Duration::from_secs(general.upstream_dc_probe_interval_secs),
                 timeout: Duration::from_millis(general.upstream_dc_probe_timeout_ms),
                 cancel: CancellationToken::new(),
+                dc_overrides: Arc::new(
+                    if general.upstream_dc_probe == UpstreamDcProbeMode::Telegram {
+                        DcProbePolicy::parse_dc_overrides(dc_overrides)
+                    } else {
+                        HashMap::new()
+                    },
+                ),
             });
         self
     }

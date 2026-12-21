@@ -394,7 +394,7 @@ pub(crate) fn test_runtime_generation_with_admission(
             config.general.upstream_connect_failfast_hard_errors,
             stats.clone(),
         )
-        .with_dc_probe(&config.general),
+        .with_dc_probe(&config.general, &config.dc_overrides),
     );
     let _config_tx = config_tx;
     RuntimeGeneration::new(

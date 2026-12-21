@@ -1102,6 +1102,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
   - `connect` (default) measures connection setup. For SOCKS5 this includes the CONNECT reply. A local proxy can acknowledge CONNECT before reaching Telegram.
   - `observe` measures and reports the MTProto probe result separately. A successful connection counts even if the DC stays silent or sends an invalid response.
   - `telegram` counts only valid probe responses for upstream health. After [`upstream_unhealthy_fail_threshold`](#upstream_unhealthy_fail_threshold) consecutive failed cycles, an upstream is marked unhealthy and excluded from route selection until it recovers. Selection prefers healthy routes with a confirmed response for the target DC. If none has one, the usual selection among healthy routes applies.
+  - In `telegram`, a DC with `dc_overrides` uses only its explicit addresses. A confirmed endpoint can take priority within the same DC group. `observe` keeps the usual CONNECT targets.
   - For SOCKS4 and SOCKS5 upstreams with `scopes` set, any background check uses the existing CONNECT check.
   - Startup checks whether a TCP connection can be opened in all three modes. In the MTProto modes, the first probe cycle starts in the background immediately after startup.
   - Both MTProto modes send an unencrypted `req_pq_multi` with a random nonce as its only parameter. They check for `resPQ` with the same nonce. Server identity requires a separate authenticated exchange.

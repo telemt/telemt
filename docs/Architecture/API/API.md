@@ -1241,7 +1241,9 @@ sequentially and tries endpoints in the configured IPv4/IPv6 preference and
 fallback order. The endpoint deadline covers connection setup and the probe
 response together. The interval starts after the full cycle finishes, so the
 time to exclude a route depends on both cycle duration and the configured
-interval.
+interval. With `telegram`, a DC with address overrides uses its explicit targets
+for the probe. A valid response can give an endpoint priority within that same
+DC group. `observe` keeps the usual CONNECT targets.
 
 In `observe` mode, a successful connection counts toward health and selection
 regardless of the MTProto response. With a published `telegram` snapshot,
@@ -1284,7 +1286,7 @@ keeps `connect_ms` and reports `response_ms: null`.
 | `ok` | Valid probe response with the matching nonce. |
 | `timeout` | Connection setup or the probe timed out. |
 | `invalid_response` | The reply failed MTProto response validation. |
-| `connect_error` | Connection setup failed. |
+| `connect_error` | Connection setup failed or the DC had no endpoint in an enabled address family. |
 | `io_error` | Probe I/O failed, including EOF. |
 | `internal_error` | Unexpected local probe error. |
 

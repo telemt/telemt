@@ -62,7 +62,9 @@ impl UpstreamManager {
                         u.fails = 0;
 
                         if let Some(di) = dc_idx.and_then(|dc| {
-                            if u.telegram_health().is_none() {
+                            if !Self::is_unscoped_upstream(&u.config)
+                                && u.telegram_health().is_none()
+                            {
                                 UpstreamState::dc_array_idx(dc)
                             } else {
                                 self.connect_latency_index(dc)

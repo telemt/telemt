@@ -82,7 +82,7 @@ pub(super) async fn run_telemt_core(
             config.general.upstream_connect_failfast_hard_errors,
             stats.clone(),
         )
-        .with_dc_probe(&config.general)
+        .with_dc_probe(&config.general, &config.dc_overrides)
         .with_dns_overrides(&config.network.dns_overrides)?,
     );
     let ip_tracker = Arc::new(UserIpTracker::new());

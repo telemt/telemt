@@ -59,6 +59,14 @@ fn policy(mode: UpstreamDcProbeMode, timeout_ms: u64, fail_threshold: u32) -> Ge
 }
 
 fn manager(configs: Vec<UpstreamConfig>, general: &GeneralConfig) -> UpstreamManager {
+    manager_with_overrides(configs, general, &HashMap::new())
+}
+
+fn manager_with_overrides(
+    configs: Vec<UpstreamConfig>,
+    general: &GeneralConfig,
+    dc_overrides: &HashMap<String, Vec<String>>,
+) -> UpstreamManager {
     UpstreamManager::new(
         configs,
         1,
@@ -69,7 +77,7 @@ fn manager(configs: Vec<UpstreamConfig>, general: &GeneralConfig) -> UpstreamMan
         false,
         Arc::new(Stats::new()),
     )
-    .with_dc_probe(general)
+    .with_dc_probe(general, dc_overrides)
 }
 
 async fn recv_socks_connect(listener: &TcpListener) -> (TcpStream, SocketAddr) {
@@ -162,7 +170,7 @@ async fn cycle(
     };
     timeout(TEST_TIMEOUT, async {
         let (_, targets) = tokio::join!(
-            manager.check_health_cycle(groups, true, true, true, &mut rotation),
+            manager.check_health_cycle(groups, None, true, true, true, &mut rotation),
             peer,
         );
         targets
@@ -307,6 +315,189 @@ async fn telegram_cycle_fallback_threshold_and_connect_health_are_independent() 
     assert_eq!(manager.select_upstream(Some(203), None).await, None);
 }
 
+async fn client_destination(
+    manager: &UpstreamManager,
+    listener: &TcpListener,
+    target: SocketAddr,
+    dc: i16,
+) -> SocketAddr {
+    let (_, destination) = timeout(TEST_TIMEOUT, async {
+        let client = async {
+            let _stream = manager.connect(target, Some(dc), None).await.unwrap();
+        };
+        tokio::join!(client, serve(listener, Reply::ConnectOnly))
+    })
+    .await
+    .unwrap();
+    destination
+}
+
+#[tokio::test]
+async fn telegram_client_connect_uses_the_confirmed_family_only_for_the_same_group() {
+    use UpstreamDcProbeMode::{Connect, Observe, Telegram};
+
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let mut groups = UpstreamManager::build_health_check_groups(true, true, &HashMap::new());
+    groups.retain(|group| group.dc_idx == 2);
+    let v4 = groups[0].v4_endpoints[0];
+    let v6 = groups[0].v6_endpoints[0];
+    for mode in [Connect, Observe, Telegram] {
+        let mut upstream = socks_upstream(&listener, 1, "");
+        upstream.prefer = Some(6);
+        let manager = manager(vec![upstream], &policy(mode, 1000, 2));
+        manager.upstreams.write().await[0].dc_ip_pref[1] = IpPreference::PreferV6;
+
+        let replies: &[Reply] = match mode {
+            Connect => &[Reply::ConnectOnly],
+            Observe => &[Reply::Invalid],
+            Telegram => &[Reply::Invalid, Reply::Valid],
+        };
+        let targets = cycle(&manager, &listener, &groups, replies).await;
+        if mode == Telegram {
+            assert_eq!(targets, [v6, v4]);
+            assert_eq!(client_destination(&manager, &listener, v6, 2).await, v4);
+            assert_eq!(client_destination(&manager, &listener, v6, -2).await, v4);
+            for target in [loopback(8443), SocketAddr::new(v4.ip(), v4.port() + 1)] {
+                assert_eq!(
+                    client_destination(&manager, &listener, target, 2).await,
+                    target
+                );
+            }
+        } else {
+            assert_eq!(targets, [v6]);
+            assert_eq!(client_destination(&manager, &listener, v6, 2).await, v6);
+        }
+    }
+}
+
+#[tokio::test]
+async fn telegram_overrides_replace_builtins_and_preserve_the_signed_client_target() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let v4 = loopback(20443);
+    let v6: SocketAddr = "[::1]:10443".parse().unwrap();
+    let dc203 = loopback(20203);
+    let overrides = HashMap::from([
+        ("2".to_string(), vec![v6.to_string(), v4.to_string()]),
+        ("-2".to_string(), vec![v6.to_string(), v4.to_string()]),
+        ("02".to_string(), vec![loopback(30443).to_string()]),
+        ("203".to_string(), vec![dc203.to_string()]),
+    ]);
+    let mut upstream = socks_upstream(&listener, 1, "");
+    upstream.prefer = Some(6);
+    let manager = manager_with_overrides(
+        vec![upstream],
+        &policy(UpstreamDcProbeMode::Telegram, 1000, 2),
+        &overrides,
+    );
+    let legacy_groups = UpstreamManager::build_health_check_groups(true, true, &overrides);
+    let probe_policy = manager.telegram_policy().unwrap();
+    let mut groups = probe_policy.telegram_health_groups(&legacy_groups);
+    assert!(!groups.iter().any(|group| group.dc_idx == -2));
+    groups.retain(|group| group.dc_idx == 2);
+    assert_eq!(groups[0].v4_endpoints, [v4]);
+    assert_eq!(groups[0].v6_endpoints, [v6]);
+
+    assert_eq!(
+        client_destination(&manager, &listener, dc203, 203).await,
+        dc203
+    );
+    assert_eq!(first_upstream(&manager).dc[1].latency_ema_ms, None);
+    assert_eq!(client_destination(&manager, &listener, v4, 2).await, v4);
+
+    let targets = cycle(
+        &manager,
+        &listener,
+        &groups,
+        &[Reply::Invalid, Reply::Valid],
+    )
+    .await;
+    assert_eq!(targets, [v6, v4]);
+    assert_eq!(client_destination(&manager, &listener, v6, 2).await, v4);
+    assert_eq!(client_destination(&manager, &listener, v6, -2).await, v6);
+    assert_eq!(probe_policy.response_group(-2), None);
+
+    cycle(
+        &manager,
+        &listener,
+        &groups,
+        &[Reply::Invalid, Reply::Invalid],
+    )
+    .await;
+    assert_eq!(client_destination(&manager, &listener, v6, 2).await, v6);
+    assert_eq!(first_upstream(&manager).effective_latency_ms, None);
+}
+
+#[tokio::test]
+async fn telegram_overrides_with_unavailable_families_publish_failed_checks() {
+    let listener = TcpListener::bind(loopback(0)).await.unwrap();
+    let mut overrides: HashMap<_, _> = (1..=NUM_DCS)
+        .map(|dc| (dc.to_string(), vec![format!("[::1]:{}", 10000 + dc)]))
+        .collect();
+    overrides.insert("203".to_string(), vec!["[::1]:10203".to_string()]);
+    let manager = manager_with_overrides(
+        vec![socks_upstream(&listener, 1, "")],
+        &policy(UpstreamDcProbeMode::Telegram, 500, 2),
+        &overrides,
+    );
+    let groups = UpstreamManager::build_health_check_groups(true, false, &overrides);
+    let telegram_groups = manager
+        .telegram_policy()
+        .unwrap()
+        .telegram_health_groups(&groups);
+    assert_eq!(telegram_groups.len(), NUM_DCS + 1);
+    assert_eq!(telegram_groups.last().unwrap().dc_idx, 203);
+    assert!(
+        telegram_groups
+            .iter()
+            .all(|group| { group.v4_endpoints.is_empty() && group.v6_endpoints.is_empty() })
+    );
+
+    let mut rotation = EndpointRotation::new();
+    for failures in [1, 2] {
+        timeout(
+            TEST_TIMEOUT,
+            manager.check_health_cycle(
+                &groups,
+                Some(&telegram_groups),
+                false,
+                true,
+                false,
+                &mut rotation,
+            ),
+        )
+        .await
+        .unwrap();
+        let item = first_upstream(&manager);
+        assert_eq!(item.healthy, failures < 2);
+        assert_eq!(item.fails, failures);
+        let dc = item.telegram_probe.unwrap().dc;
+        assert_eq!(dc.len(), NUM_DCS + 1);
+        assert_eq!(dc.last().unwrap().dc, 203);
+        assert!(dc.iter().all(|entry| {
+            entry.status == TelegramProbeStatus::ConnectError
+                && entry.connect_ms.is_none()
+                && entry.response_ms.is_none()
+        }));
+
+        if failures == 1 {
+            for (dc, target) in [(2, "[::1]:10002"), (203, "[::1]:10203")] {
+                let target = target.parse().unwrap();
+                let result = timeout(TEST_TIMEOUT, manager.connect(target, Some(dc), None))
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(result, Err(ProxyError::Config(message)) if message.contains("family policy"))
+                );
+            }
+        }
+    }
+    assert!(
+        timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn scoped_socks5_uses_legacy_health_and_recovers_with_client_credentials() {
     let listener = TcpListener::bind(loopback(0)).await.unwrap();
@@ -327,7 +518,7 @@ async fn scoped_socks5_uses_legacy_health_and_recovers_with_client_credentials()
             let groups = [group(203)];
             let mut rotation = EndpointRotation::new();
             tokio::join!(
-                manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+                manager.check_health_cycle(&groups, None, false, true, false, &mut rotation),
                 serve_background,
             );
         })
@@ -407,7 +598,7 @@ async fn scoped_socks4_health_check_sends_only_connect() {
             assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         };
         tokio::join!(
-            manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+            manager.check_health_cycle(&groups, None, false, true, false, &mut rotation),
             serve_background,
         );
     })
@@ -508,7 +699,7 @@ async fn telegram_connect_and_response_share_one_deadline() {
         let mut rotation = EndpointRotation::new();
         let groups = [group(2)];
         tokio::join!(
-            manager.check_health_cycle(&groups, false, true, false, &mut rotation),
+            manager.check_health_cycle(&groups, None, false, true, false, &mut rotation),
             peer,
         );
     })
