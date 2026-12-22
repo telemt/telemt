@@ -26,9 +26,9 @@ enum RefillOutcome {
     Obsolete,
 }
 
-fn refill_open_intent(contour: WriterContour) -> WriterOpenIntent {
-    match contour {
-        WriterContour::Active | WriterContour::Warm => WriterOpenIntent::Coverage,
+fn refill_open_intent(target: RefillTargetKey) -> WriterOpenIntent {
+    match target.contour {
+        WriterContour::Active | WriterContour::Warm => WriterOpenIntent::Refill(target),
         WriterContour::Draining => WriterOpenIntent::Normal,
     }
 }
@@ -231,6 +231,13 @@ impl MePool {
         }
         let start = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % candidates.len();
         for offset in 0..candidates.len() {
+            // A single fallback round can outlive its owner while waiting for
+            // quarantine or for a previous candidate to finish connecting.
+            if let WriterOpenIntent::Refill(target) = intent
+                && !self.refill_target_is_authoritative(target)
+            {
+                return false;
+            }
             let idx = (start + offset) % candidates.len();
             let addr = candidates[idx];
             match self
@@ -299,7 +306,7 @@ impl MePool {
         if !self.refill_target_is_authoritative(target) {
             return RefillOutcome::Obsolete;
         }
-        let open_intent = refill_open_intent(target.contour);
+        let open_intent = refill_open_intent(target);
         let fast_retries = self.reconnect_runtime.me_reconnect_fast_retry_count.max(1);
         let mut total_attempts = 0u32;
         let same_endpoint_quarantined = self.is_endpoint_quarantined(addr).await;
@@ -401,6 +408,9 @@ impl MePool {
             }
         }
 
+        if !self.refill_target_is_authoritative(target) {
+            return RefillOutcome::Obsolete;
+        }
         self.stats.increment_me_refill_failed_total();
         RefillOutcome::Failed
     }
@@ -500,14 +510,23 @@ impl MePool {
 }
 
 #[cfg(test)]
+mod convergence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn warm_refill_preserves_required_floor_coverage() {
-        assert_eq!(
-            refill_open_intent(WriterContour::Warm),
-            WriterOpenIntent::Coverage
-        );
+        let target = RefillTargetKey {
+            dc: 2,
+            family: IpFamily::V4,
+            generation: 3,
+            endpoint_revision: 7,
+            contour: WriterContour::Warm,
+        };
+        let intent = refill_open_intent(target);
+        assert!(intent.is_coverage());
+        assert_eq!(intent, WriterOpenIntent::Refill(target));
     }
 }

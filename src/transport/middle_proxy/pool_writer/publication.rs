@@ -18,6 +18,15 @@ impl MePool {
         let mut writers = self.writers.write().await;
         let mut registry_registration = self.registry.prepare_writer_registration().await;
         let coordinator = self.reinit.coordinator.lock();
+        // A removed endpoint can reappear while the dial is in flight. Compare
+        // revisions under the same lock that publishes the endpoint snapshot.
+        if let WriterOpenIntent::Refill(target) = intent
+            && target.endpoint_revision != coordinator.endpoint_revision
+        {
+            return Err(ProxyError::Proxy(
+                "ME refill endpoint revision changed before publication".into(),
+            ));
+        }
         let contour = self.authorize_writer_publication(&writer, &coordinator)?;
         self.authorize_writer_publication_capacity(&writer, contour, intent, writers.as_slice())?;
         writer.contour.store(contour.as_u8(), Ordering::Release);
@@ -95,8 +104,7 @@ impl MePool {
         };
         // Recovery coverage must remain publishable during suppression; the serialized
         // per-group floor check below still bounds it and generation authority is unchanged.
-        let recovery_coverage =
-            contour == WriterContour::Active && intent == WriterOpenIntent::Coverage;
+        let recovery_coverage = contour == WriterContour::Active && intent.is_coverage();
         if !configured
             || (self.is_family_temporarily_suppressed(family, now_epoch_secs) && !recovery_coverage)
         {
