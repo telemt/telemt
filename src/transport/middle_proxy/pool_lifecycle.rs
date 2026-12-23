@@ -245,8 +245,7 @@ impl MePoolLifecycle {
         #[cfg(test)]
         self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + timeout;
-        self.begin_shutdown();
-        pool.set_runtime_ready(false);
+        pool.begin_shutdown();
 
         let registrations_stopped =
             Self::wait_until(deadline, self.admission.wait_for_registrations()).await;
@@ -322,6 +321,11 @@ impl MePool {
     pub(crate) fn begin_shutdown(&self) {
         self.lifecycle.begin_shutdown();
         self.set_runtime_ready(false);
+        self.nat_runtime.discovery.retire_bound_contexts();
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.lifecycle.shutdown_started.load(Ordering::Acquire)
     }
 }
 

@@ -241,9 +241,21 @@ impl MePool {
         family: IpFamily,
         bind_ip: Option<IpAddr>,
     ) -> Option<std::net::SocketAddr> {
-        if let Some(bind_ip) = bind_ip {
-            return self.reflect_bound_addr(family, bind_ip).await;
+        if self.is_shutting_down() {
+            return None;
         }
+        let reflected = match bind_ip {
+            Some(ip) => self.reflect_bound_addr(family, ip).await,
+            None => self.reflect_shared_addr(family).await,
+        };
+        // A refresh can complete before retirement while its caller is still suspended.
+        reflected.filter(|_| !self.is_shutting_down())
+    }
+
+    async fn reflect_shared_addr(
+        self: &Arc<Self>,
+        family: IpFamily,
+    ) -> Option<std::net::SocketAddr> {
         if let Some(cached) = self.cached_shared_reflection(family).await {
             return cached;
         }
