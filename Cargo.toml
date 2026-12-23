@@ -64,6 +64,7 @@ arc-swap = "1.9.2"
 lru = "0.18.4"
 rand = "0.10.2"
 chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = { version = "0.10.4", features = ["serde"] }
 hex = "0.4.3"
 base64 = "0.22.1"
 url = "2.5.8"

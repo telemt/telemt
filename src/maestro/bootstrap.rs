@@ -264,40 +264,28 @@ pub(super) async fn bootstrap(
         )
         .await;
 
-    let logging_guard: Option<crate::logging::LoggingGuard>;
-    match log_destination {
+    let logging_guard = match log_destination {
         crate::logging::LogDestination::Stderr => {
-            let fmt_layer = if config.general.disable_colors {
-                fmt::Layer::default().with_ansi(false)
-            } else {
-                fmt::Layer::default().with_ansi(true)
-            };
+            let fmt_layer = fmt::Layer::default()
+                .with_timer(crate::logging::LogTimestamp(config.logging.timezone))
+                .with_ansi(!config.general.disable_colors);
             tracing_subscriber::registry()
                 .with(filter_layer)
                 .with(fmt_layer)
                 .init();
-            logging_guard = None;
+            None
         }
-        #[cfg(unix)]
-        crate::logging::LogDestination::Syslog => {
+        destination => {
             let logging_opts = crate::logging::LoggingOptions {
-                destination: log_destination,
+                destination,
+                timezone: config.logging.timezone,
                 disable_colors: true,
                 strict_runtime_paths,
             };
             let (_, guard) = crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            logging_guard = Some(guard);
+            Some(guard)
         }
-        crate::logging::LogDestination::File { .. } => {
-            let logging_opts = crate::logging::LoggingOptions {
-                destination: log_destination,
-                disable_colors: true,
-                strict_runtime_paths,
-            };
-            let (_, guard) = crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            logging_guard = Some(guard);
-        }
-    }
+    };
     let runtime_log_filter = runtime_tasks::RuntimeLogFilter::new(filter_handle);
 
     startup_tracker

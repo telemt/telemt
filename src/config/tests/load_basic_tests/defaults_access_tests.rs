@@ -192,6 +192,7 @@ fn logging_config_is_loaded_from_strict_config() {
 
             [logging]
             destination = "file"
+            timezone = "America/New_York"
             path = "/tmp/telemt.log"
             rotation = "daily"
             max_size_bytes = 1024
@@ -207,11 +208,25 @@ fn logging_config_is_loaded_from_strict_config() {
     );
 
     assert_eq!(cfg.logging.destination, LoggingDestination::File);
+    assert_eq!(cfg.logging.timezone, Some(chrono_tz::America::New_York));
     assert_eq!(cfg.logging.path.as_deref(), Some("/tmp/telemt.log"));
     assert_eq!(cfg.logging.rotation, LogRotation::Daily);
     assert_eq!(cfg.logging.max_size_bytes, 1024);
     assert_eq!(cfg.logging.max_files, 3);
     assert_eq!(cfg.logging.max_age_secs, 60);
+}
+
+#[test]
+fn logging_config_rejects_an_unknown_timezone() {
+    let error = load_config_error_from_temp_toml(
+        r#"
+            [logging]
+            timezone = "America/Unknown"
+        "#,
+    );
+
+    assert!(error.contains("failed to parse timezone"), "{error}");
+    assert!(error.contains("America/Unknown"), "{error}");
 }
 
 #[test]

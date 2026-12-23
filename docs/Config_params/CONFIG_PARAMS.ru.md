@@ -114,6 +114,7 @@
 | Ключ | Тип | По умолчанию | Hot-Reload |
 | --- | --- | --- | --- |
 | [`destination`](#loggingdestination) | `"stderr"` / `"syslog"` / `"file"` | `"stderr"` | `✘` |
+| [`timezone`](#loggingtimezone) | `String` | UTC | `✘` |
 | [`path`](#loggingpath) | `String` | — | `✘` |
 | [`rotation`](#loggingrotation) | `"never"` / `"minutely"` / `"hourly"` / `"daily"` / `"weekly"` | `"never"` | `✘` |
 | [`max_size_bytes`](#loggingmax_size_bytes) | `u64` | `0` | `✘` |
@@ -129,6 +130,15 @@
     [logging]
     destination = "file"
     path = "/var/log/telemt.log"
+    ```
+## logging.timezone
+  - **Ограничения / валидация**: Допустимо имя часового пояса IANA.
+  - **Описание**: Задаёт часовой пояс для режимов `stderr` и `file`. При заданной зоне метка включает числовое смещение, например `-05:00`. По умолчанию сохраняется UTC (`Z`). Syslog и ротация файлов не меняются.
+  - **Пример**:
+
+    ```toml
+    [logging]
+    timezone = "America/New_York"
     ```
 ## logging.path
   - **Ограничения / валидация**: Обязателен при `logging.destination = "file"`; не может быть пустым.

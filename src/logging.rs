@@ -10,6 +10,9 @@
 
 use crate::config::{LogRotation, LoggingConfig, LoggingDestination};
 
+use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
+use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt, reload};
@@ -75,10 +78,36 @@ pub struct LogCliOptions {
 pub struct LoggingOptions {
     /// Where to send logs.
     pub destination: LogDestination,
+    /// IANA time zone for application timestamps. `None` keeps UTC.
+    pub timezone: Option<Tz>,
     /// Disable ANSI colors.
     pub disable_colors: bool,
     /// Require trusted, symlink-free log parents on Unix. Disabled by default for compatibility.
     pub strict_runtime_paths: bool,
+}
+
+pub(crate) struct LogTimestamp(pub(crate) Option<Tz>);
+
+impl LogTimestamp {
+    fn write_zoned(
+        writer: &mut Writer<'_>,
+        instant: DateTime<Utc>,
+        timezone: Tz,
+    ) -> std::fmt::Result {
+        instant
+            .with_timezone(&timezone)
+            .format("%Y-%m-%dT%H:%M:%S%.6f%:z")
+            .write_to(writer)
+    }
+}
+
+impl FormatTime for LogTimestamp {
+    fn format_time(&self, writer: &mut Writer<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(timezone) => Self::write_zoned(writer, Utc::now(), timezone),
+            None => fmt::time::SystemTime.format_time(writer),
+        }
+    }
 }
 
 /// Guard that must be held to keep file logging active.
@@ -114,6 +143,7 @@ pub fn init_logging(
     match &opts.destination {
         LogDestination::Stderr => {
             let fmt_layer = fmt::Layer::default()
+                .with_timer(LogTimestamp(opts.timezone))
                 .with_ansi(!opts.disable_colors)
                 .with_target(true);
 
@@ -149,6 +179,7 @@ pub fn init_logging(
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
 
             let fmt_layer = fmt::Layer::default()
+                .with_timer(LogTimestamp(opts.timezone))
                 .with_ansi(false)
                 .with_target(true)
                 .with_writer(non_blocking);
