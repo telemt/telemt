@@ -247,13 +247,18 @@ where
         };
         tokio::pin!(copy);
 
-        let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
+        let period = WATCHDOG_INTERVAL;
+        #[cfg(test)]
+        let period = cadence::PERIOD.try_with(|&period| period).unwrap_or(period);
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         let mut previous = RelaySignalSample::default();
         let mut previous_log_c2s = 0u64;
         let mut previous_log_s2c = 0u64;
         let mut previous_sample_at = epoch;
+        #[cfg(test)]
+        let mut previous_watchdog_at = epoch;
 
         loop {
             tokio::select! {
@@ -275,6 +280,40 @@ where
                 }
                 _ = interval.tick() => {
                     let now = Instant::now();
+                    let tick_secs = now.saturating_duration_since(previous_sample_at).as_secs_f64();
+                    let mut observe = |sample| {
+                        let delta = sample_delta(sample, previous);
+                        if let Some(transition) = controller.observe(delta, tick_secs) {
+                            apply_controller_transition(
+                                transition,
+                                &mut controller,
+                                &mut lease,
+                                &c2s_state,
+                                &s2c_state,
+                                effective_base,
+                                (ceiling_c2s_bytes, ceiling_s2c_bytes),
+                                budget.as_ref(),
+                            );
+                        }
+                        reconcile_reservation(&mut lease, &c2s_state, &s2c_state);
+                        previous = sample;
+                        previous_sample_at = now;
+                    };
+
+                    // Extra replay samples must not advance the watchdog or rate log.
+                    #[cfg(test)]
+                    let secs = {
+                        let elapsed = now.saturating_duration_since(previous_watchdog_at);
+                        if period < WATCHDOG_INTERVAL && elapsed < WATCHDOG_INTERVAL {
+                            observe(current_sample(&counters));
+                            continue;
+                        }
+                        previous_watchdog_at = now;
+                        elapsed.as_secs_f64()
+                    };
+                    #[cfg(not(test))]
+                    let secs = tick_secs;
+
                     let idle = counters.idle_duration(now, epoch);
                     if quota_exceeded.load(Ordering::Acquire) {
                         warn!(user = %user_owned, "User data quota reached, closing relay");
@@ -295,7 +334,6 @@ where
                     let c2s_delta = watchdog_delta(sample.c2s_bytes, previous_log_c2s);
                     let s2c_delta = watchdog_delta(sample.s2c_written_bytes, previous_log_s2c);
                     if c2s_delta > 0 || s2c_delta > 0 {
-                        let secs = now.saturating_duration_since(previous_sample_at).as_secs_f64();
                         debug!(
                             user = %user_owned,
                             c2s_kbps = (c2s_delta as f64 / secs / 1024.0) as u64,
@@ -306,25 +344,9 @@ where
                         );
                     }
 
-                    let delta = sample_delta(sample, previous);
-                    let tick_secs = now.saturating_duration_since(previous_sample_at).as_secs_f64();
-                    if let Some(transition) = controller.observe(delta, tick_secs) {
-                        apply_controller_transition(
-                            transition,
-                            &mut controller,
-                            &mut lease,
-                            &c2s_state,
-                            &s2c_state,
-                            effective_base,
-                            (ceiling_c2s_bytes, ceiling_s2c_bytes),
-                            budget.as_ref(),
-                        );
-                    }
-                    reconcile_reservation(&mut lease, &c2s_state, &s2c_state);
-                    previous = sample;
+                    observe(sample);
                     previous_log_c2s = sample.c2s_bytes;
                     previous_log_s2c = sample.s2c_written_bytes;
-                    previous_sample_at = now;
                 }
             }
         }
@@ -535,3 +557,6 @@ fn reconcile_reservation(
         .max(s2c_state.desired_bytes.load(Ordering::Acquire));
     lease.shrink_to(covered_c2s.saturating_add(covered_s2c));
 }
+
+#[cfg(test)]
+mod cadence;
