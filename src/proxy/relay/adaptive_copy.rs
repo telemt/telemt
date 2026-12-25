@@ -281,7 +281,8 @@ where
                 _ = interval.tick() => {
                     let now = Instant::now();
                     let tick_secs = now.saturating_duration_since(previous_sample_at).as_secs_f64();
-                    let mut observe = |sample| {
+                    let sample = current_sample(&counters, &previous);
+                    let mut observe = || {
                         let delta = sample_delta(sample, previous);
                         if let Some(transition) = controller.observe(delta, tick_secs) {
                             apply_controller_transition(
@@ -305,7 +306,7 @@ where
                     let secs = {
                         let elapsed = now.saturating_duration_since(previous_watchdog_at);
                         if period < WATCHDOG_INTERVAL && elapsed < WATCHDOG_INTERVAL {
-                            observe(current_sample(&counters));
+                            observe();
                             continue;
                         }
                         previous_watchdog_at = now;
@@ -330,7 +331,6 @@ where
                         break AdaptiveRelayOutcome::ActivityTimeout;
                     }
 
-                    let sample = current_sample(counters.as_ref());
                     let c2s_delta = watchdog_delta(sample.c2s_bytes, previous_log_c2s);
                     let s2c_delta = watchdog_delta(sample.s2c_written_bytes, previous_log_s2c);
                     if c2s_delta > 0 || s2c_delta > 0 {
@@ -344,7 +344,7 @@ where
                         );
                     }
 
-                    observe(sample);
+                    observe();
                     previous_log_c2s = sample.c2s_bytes;
                     previous_log_s2c = sample.s2c_written_bytes;
                 }
@@ -439,16 +439,24 @@ fn initial_base_sizes(
     )
 }
 
-fn current_sample(counters: &SharedCounters) -> RelaySignalSample {
+fn current_sample(counters: &SharedCounters, previous: &RelaySignalSample) -> RelaySignalSample {
+    let writes = counters.s2c_ops.load(Ordering::Relaxed);
+    // Either direction can wake the relay. Only consecutive observations of
+    // the same blocked write count as a stall, even if a new write also blocks.
+    let pending = if !counters.s2c_write_pending.load(Ordering::Relaxed) {
+        0
+    } else if writes == previous.s2c_write_ops {
+        previous.s2c_consecutive_pending_writes.saturating_add(1)
+    } else {
+        1
+    };
     RelaySignalSample {
         c2s_bytes: counters.c2s_bytes.load(Ordering::Relaxed),
         s2c_requested_bytes: counters.s2c_requested_bytes.load(Ordering::Relaxed),
         s2c_written_bytes: counters.s2c_bytes.load(Ordering::Relaxed),
-        s2c_write_ops: counters.s2c_ops.load(Ordering::Relaxed),
+        s2c_write_ops: writes,
         s2c_partial_writes: counters.s2c_partial_writes.load(Ordering::Relaxed),
-        s2c_consecutive_pending_writes: counters
-            .s2c_consecutive_pending_writes
-            .load(Ordering::Relaxed),
+        s2c_consecutive_pending_writes: pending,
     }
 }
 
