@@ -69,13 +69,23 @@ struct SystemMemorySample {
     process_rss_bytes: u64,
 }
 
+// The target, its recovery progress and the last processed totals share a lifetime.
+// Sampling totals at activation would discard events since the last completed update.
+#[derive(Default)]
+struct ControllerState {
+    promotion_denied_total: u64,
+    minimum_fallback_total: u64,
+    admission_rejected_total: u64,
+    healthy_streak: u8,
+}
+
 /// Process-wide hard envelope and adaptive target for Direct copy buffers.
 pub(crate) struct DirectBufferBudget {
     hard_limit_bytes: u64,
     target_bytes: AtomicU64,
     reserved_bytes: AtomicU64,
     active_controller_generation: AtomicU64,
-    controller_update: ParkingMutex<()>,
+    controller_update: ParkingMutex<ControllerState>,
     pressure_generation: AtomicU64,
     pressure_tx: watch::Sender<u64>,
     memory_total_bytes: AtomicU64,
@@ -101,7 +111,7 @@ impl DirectBufferBudget {
             target_bytes: AtomicU64::new(hard_limit_bytes),
             reserved_bytes: AtomicU64::new(0),
             active_controller_generation: AtomicU64::new(0),
-            controller_update: ParkingMutex::new(()),
+            controller_update: ParkingMutex::new(ControllerState::default()),
             pressure_generation: AtomicU64::new(0),
             pressure_tx,
             memory_total_bytes: AtomicU64::new(0),
@@ -135,7 +145,10 @@ impl DirectBufferBudget {
             .fetch_max(generation, Ordering::AcqRel);
     }
 
-    fn begin_controller_update(&self, generation: u64) -> Option<ParkingMutexGuard<'_, ()>> {
+    fn begin_controller_update(
+        &self,
+        generation: u64,
+    ) -> Option<ParkingMutexGuard<'_, ControllerState>> {
         let controller_update = self.controller_update.lock();
         (self.active_controller_generation.load(Ordering::Acquire) == generation)
             .then_some(controller_update)

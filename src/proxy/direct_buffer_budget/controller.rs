@@ -34,10 +34,6 @@ pub(crate) async fn run_direct_buffer_budget_controller(
 ) {
     let mut interval = tokio::time::interval(CONTROL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut healthy_streak = 0u8;
-    let mut previous_denied = 0u64;
-    let mut previous_fallback = 0u64;
-    let mut previous_rejected = 0u64;
     let pool_trim_low = buffer_pool
         .max_buffers()
         .min(BUFFER_POOL_TRIM_LOW_WATERMARK);
@@ -52,25 +48,12 @@ pub(crate) async fn run_direct_buffer_budget_controller(
             continue;
         }
         let sample = read_system_memory_sample().await;
-        let Some(_controller_update) = budget.begin_controller_update(source_generation) else {
+        let Some(mut state) = budget.begin_controller_update(source_generation) else {
             continue;
         };
         budget.update_system_sample(sample);
 
         let snapshot = budget.snapshot();
-        let denied_delta = snapshot
-            .promotion_denied_total
-            .saturating_sub(previous_denied);
-        previous_denied = snapshot.promotion_denied_total;
-        let fallback_delta = snapshot
-            .minimum_fallback_total
-            .saturating_sub(previous_fallback);
-        previous_fallback = snapshot.minimum_fallback_total;
-        let rejected_delta = snapshot
-            .admission_rejected_total
-            .saturating_sub(previous_rejected);
-        previous_rejected = snapshot.admission_rejected_total;
-
         let connection_pct = connection_fill_pct(connection_slots.as_ref(), max_connections);
         let memory_available_pct = percentage(sample.available_bytes, sample.total_bytes);
         let target_utilization_pct = percentage(snapshot.reserved_bytes, snapshot.target_bytes);
@@ -78,9 +61,12 @@ pub(crate) async fn run_direct_buffer_budget_controller(
             || connection_pct.is_some_and(|value| value >= 85)
             || memory_available_pct.is_some_and(|value| value <= 15)
             || target_utilization_pct.is_some_and(|value| value >= 90)
-            || denied_delta > 0
-            || fallback_delta > 0
-            || rejected_delta > 0;
+            || snapshot.promotion_denied_total > state.promotion_denied_total
+            || snapshot.minimum_fallback_total > state.minimum_fallback_total
+            || snapshot.admission_rejected_total > state.admission_rejected_total;
+        state.promotion_denied_total = snapshot.promotion_denied_total;
+        state.minimum_fallback_total = snapshot.minimum_fallback_total;
+        state.admission_rejected_total = snapshot.admission_rejected_total;
 
         if !pressure {
             pool_trim_armed = true;
@@ -107,7 +93,7 @@ pub(crate) async fn run_direct_buffer_budget_controller(
         };
 
         if pressure {
-            healthy_streak = 0;
+            state.healthy_streak = 0;
             let reduced = snapshot.target_bytes.saturating_mul(3) / 4;
             budget.set_target_bytes(reduced.min(headroom_target));
             continue;
@@ -116,16 +102,16 @@ pub(crate) async fn run_direct_buffer_budget_controller(
         let healthy = memory_available_pct.is_none_or(|value| value >= 30)
             && connection_pct.is_none_or(|value| value <= 70);
         if !healthy {
-            healthy_streak = 0;
+            state.healthy_streak = 0;
             if headroom_target < snapshot.target_bytes {
                 budget.set_target_bytes(headroom_target);
             }
             continue;
         }
 
-        healthy_streak = healthy_streak.saturating_add(1);
-        if healthy_streak >= HEALTHY_RECOVERY_SAMPLES {
-            healthy_streak = 0;
+        state.healthy_streak = state.healthy_streak.saturating_add(1);
+        if state.healthy_streak >= HEALTHY_RECOVERY_SAMPLES {
+            state.healthy_streak = 0;
             let increment = (snapshot.target_bytes / 16).max(4 * 1024 * 1024);
             budget.set_target_bytes(
                 snapshot
@@ -158,6 +144,11 @@ fn percentage(value: u64, total: u64) -> Option<u8> {
 }
 
 async fn read_system_memory_sample() -> SystemMemorySample {
+    #[cfg(test)]
+    if let Some(sample) = handover::memory_sample().await {
+        return sample;
+    }
+
     #[cfg(target_os = "linux")]
     {
         let meminfo = tokio::fs::read_to_string("/proc/meminfo")
@@ -233,3 +224,6 @@ fn parse_kib_field(raw: &str, key: &str) -> u64 {
         .unwrap_or(0)
         .saturating_mul(1024)
 }
+
+#[cfg(test)]
+mod handover;
