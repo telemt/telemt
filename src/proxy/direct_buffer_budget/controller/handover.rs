@@ -2,8 +2,8 @@ use super::*;
 use std::cell::Cell;
 use tokio_test::task::{Spawn, spawn};
 
-const MIB: usize = 1024 * 1024;
-const LIMIT: usize = 64 * MIB;
+pub(super) const MIB: usize = 1024 * 1024;
+pub(super) const LIMIT: usize = 64 * MIB;
 
 tokio::task_local! {
     static SAMPLING: Cell<bool>;
@@ -20,9 +20,17 @@ pub(super) async fn memory_sample() -> Option<SystemMemorySample> {
     })
 }
 
-fn controller(
+pub(super) fn controller(
     budget: &Arc<DirectBufferBudget>,
     generation: u64,
+) -> Spawn<impl Future<Output = ()>> {
+    controller_with_slots(budget, generation, Arc::new(Semaphore::new(100)))
+}
+
+pub(super) fn controller_with_slots(
+    budget: &Arc<DirectBufferBudget>,
+    generation: u64,
+    slots: Arc<Semaphore>,
 ) -> Spawn<impl Future<Output = ()>> {
     spawn(run_direct_buffer_budget_controller(
         generation,
@@ -30,7 +38,7 @@ fn controller(
         Arc::new(BufferPool::with_config(4096, 8)),
         Arc::new(Stats::new()),
         ProxySharedState::new_with_direct_buffer_budget(budget.clone()),
-        Arc::new(Semaphore::new(100)),
+        slots,
         100,
     ))
 }
@@ -42,7 +50,7 @@ fn poll_starts_sample(task: &mut Spawn<impl Future<Output = ()>>) -> bool {
     })
 }
 
-fn tick(task: &mut Spawn<impl Future<Output = ()>>) {
+pub(super) fn tick(task: &mut Spawn<impl Future<Output = ()>>) {
     assert!(poll_starts_sample(task));
     assert!(!poll_starts_sample(task));
 }

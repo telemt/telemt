@@ -56,19 +56,21 @@ pub(crate) async fn run_direct_buffer_budget_controller(
         let snapshot = budget.snapshot();
         let connection_pct = connection_fill_pct(connection_slots.as_ref(), max_connections);
         let memory_available_pct = percentage(sample.available_bytes, sample.total_bytes);
-        let target_utilization_pct = percentage(snapshot.reserved_bytes, snapshot.target_bytes);
-        let pressure = shared.conntrack_pressure_active()
+        let saturated = |capacity| {
+            percentage(snapshot.reserved_bytes, capacity).is_some_and(|value| value >= 90)
+        };
+        let target_saturated = saturated(snapshot.target_bytes);
+        let target_miss = snapshot.promotion_denied_total > state.promotion_denied_total
+            || snapshot.minimum_fallback_total > state.minimum_fallback_total;
+        let resource_pressure = shared.conntrack_pressure_active()
             || connection_pct.is_some_and(|value| value >= 85)
             || memory_available_pct.is_some_and(|value| value <= 15)
-            || target_utilization_pct.is_some_and(|value| value >= 90)
-            || snapshot.promotion_denied_total > state.promotion_denied_total
-            || snapshot.minimum_fallback_total > state.minimum_fallback_total
             || snapshot.admission_rejected_total > state.admission_rejected_total;
         state.promotion_denied_total = snapshot.promotion_denied_total;
         state.minimum_fallback_total = snapshot.minimum_fallback_total;
         state.admission_rejected_total = snapshot.admission_rejected_total;
 
-        if !pressure {
+        if !resource_pressure && !target_saturated && !target_miss {
             pool_trim_armed = true;
         } else if pool_trim_armed && buffer_pool.pooled() > pool_trim_high {
             buffer_pool.trim_to(pool_trim_low);
@@ -92,10 +94,21 @@ pub(crate) async fn run_direct_buffer_budget_controller(
                 .min(snapshot.hard_limit_bytes)
         };
 
-        if pressure {
+        // A reduced target can itself cause both high utilization and repeated
+        // misses. Only independent pressure should compound the reduction.
+        let backoff = resource_pressure || (target_miss && !target_saturated);
+        if backoff || saturated(snapshot.hard_limit_bytes) {
             state.healthy_streak = 0;
-            let reduced = snapshot.target_bytes.saturating_mul(3) / 4;
-            budget.set_target_bytes(reduced.min(headroom_target));
+            let basis = if backoff {
+                snapshot.target_bytes
+            } else {
+                // Fixed reservations should impose a fixed cap until they drain.
+                snapshot.hard_limit_bytes
+            };
+            let reduced = (basis.saturating_mul(3) / 4).min(headroom_target);
+            if reduced < snapshot.target_bytes {
+                budget.set_target_bytes(reduced);
+            }
             continue;
         }
 
@@ -227,3 +240,5 @@ fn parse_kib_field(raw: &str, key: &str) -> u64 {
 
 #[cfg(test)]
 mod handover;
+#[cfg(test)]
+mod recovery;
