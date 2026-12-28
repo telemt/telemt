@@ -20,7 +20,7 @@ pub(super) const TEST_DEADLINE: Duration = Duration::from_secs(2);
 // Concurrency and end-to-end regressions share gated local discovery servers.
 mod freshness;
 pub(super) mod lifecycle;
-mod recovery;
+pub(super) mod recovery;
 
 /// Gated local discovery service with observable request counts.
 pub(super) struct DiscoveryServer {
@@ -82,20 +82,7 @@ async fn stun_server_response(
                 socket.send_to(&[0u8], peer).await.unwrap();
                 continue;
             };
-            let (family, ip) = match reflected {
-                IpAddr::V4(ip) => (1u8, ip.octets().to_vec()),
-                IpAddr::V6(ip) => (2u8, ip.octets().to_vec()),
-            };
-            let attribute_len = 4 + ip.len();
-            let mut response = vec![0u8; 24 + attribute_len];
-            response[..2].copy_from_slice(&0x0101u16.to_be_bytes());
-            response[2..4].copy_from_slice(&((4 + attribute_len) as u16).to_be_bytes());
-            response[4..20].copy_from_slice(&request[4..20]);
-            response[20..22].copy_from_slice(&1u16.to_be_bytes());
-            response[22..24].copy_from_slice(&(attribute_len as u16).to_be_bytes());
-            response[25] = family;
-            response[26..28].copy_from_slice(&45678u16.to_be_bytes());
-            response[28..].copy_from_slice(&ip);
+            let response = binding_response(&request, SocketAddr::new(reflected, 45678));
             socket.send_to(&response, peer).await.unwrap();
         }
     });
@@ -106,6 +93,25 @@ async fn stun_server_response(
         release,
         task,
     }
+}
+
+/// Echoes the request transaction so delayed replies can be released independently.
+pub(super) fn binding_response(request: &[u8], reflected: SocketAddr) -> Vec<u8> {
+    let (family, ip) = match reflected.ip() {
+        IpAddr::V4(ip) => (1u8, ip.octets().to_vec()),
+        IpAddr::V6(ip) => (2u8, ip.octets().to_vec()),
+    };
+    let attribute_len = 4 + ip.len();
+    let mut response = vec![0u8; 24 + attribute_len];
+    response[..2].copy_from_slice(&0x0101u16.to_be_bytes());
+    response[2..4].copy_from_slice(&((4 + attribute_len) as u16).to_be_bytes());
+    response[4..20].copy_from_slice(&request[4..20]);
+    response[20..22].copy_from_slice(&1u16.to_be_bytes());
+    response[22..24].copy_from_slice(&(attribute_len as u16).to_be_bytes());
+    response[25] = family;
+    response[26..28].copy_from_slice(&reflected.port().to_be_bytes());
+    response[28..].copy_from_slice(&ip);
+    response
 }
 
 async fn http_server(body: &'static str) -> DiscoveryServer {

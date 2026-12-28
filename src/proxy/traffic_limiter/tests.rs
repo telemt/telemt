@@ -2,6 +2,15 @@ use super::*;
 use crate::config::CidrRateLimitKey;
 
 mod bucket_contention;
+mod cidr_cleanup;
+mod cidr_lookup;
+mod low_rate;
+
+// Scope simulated epochs to a single lease workload without changing the
+// monotonic clock seen by concurrent limiter tests.
+tokio::task_local! {
+    pub(super) static EPOCH: u64;
+}
 
 impl DirectionBucket {
     pub(crate) fn should_force_reserve_failure(&self) -> bool {

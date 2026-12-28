@@ -14,6 +14,24 @@ fn field<'a>(schema: &'a ConfigSchemaData, path: &str) -> &'a FieldMetadata {
 }
 
 #[test]
+fn me_route_policy_descriptions_identify_the_reader_data_wait() {
+    let schema = config_schema().unwrap();
+    for path in [
+        "general.me_route_backpressure_base_timeout_ms",
+        "general.me_route_backpressure_high_timeout_ms",
+        "general.me_route_backpressure_high_watermark_pct",
+        "general.me_route_backpressure_enabled",
+        "general.me_route_fairshare_enabled",
+    ] {
+        let description = &field(schema, path).spec.description;
+        assert!(
+            description.contains("me_reader_route_data_wait_ms"),
+            "{path}: {description}"
+        );
+    }
+}
+
+#[test]
 fn schema_defaults_and_collection_templates_are_typed_and_secret_free() {
     let schema = config_schema().unwrap();
     let defaults = ProxyConfig::default();

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::MeResponse;
 use super::codec::WriterCommand;
@@ -68,8 +69,49 @@ pub(super) struct WriterActivitySnapshot {
 }
 
 struct RoutingTable {
-    map: DashMap<u64, mpsc::Sender<MeResponse>>,
+    map: DashMap<u64, ResponseRoute>,
     byte_budget: DashMap<u64, Arc<Semaphore>>,
+}
+
+struct ResponseRoute {
+    tx: mpsc::Sender<MeResponse>,
+    removed: Option<CancellationToken>,
+}
+
+/// The original response queue and budget after a peer close stops new routing.
+pub(super) struct DetachedRoute {
+    tx: mpsc::Sender<MeResponse>,
+    byte_budget: Arc<Semaphore>,
+}
+
+impl DetachedRoute {
+    pub(super) async fn drain(
+        self,
+        frames: impl Iterator<Item = (u32, bytes::Bytes)>,
+    ) -> RouteResult {
+        for (flags, data) in frames {
+            let permits = ConnRegistry::route_data_permits(data.len());
+            let acquired = tokio::select! {
+                _ = self.tx.closed() => return RouteResult::ChannelClosed,
+                result = self.byte_budget.clone().acquire_many_owned(permits) => result,
+            };
+            let Ok(permit) = acquired else {
+                return RouteResult::ChannelClosed;
+            };
+            let response = MeResponse::Data {
+                flags,
+                data,
+                route_permit: Some(super::RouteBytePermit::new(permit)),
+            };
+            if self.tx.send(response).await.is_err() {
+                return RouteResult::ChannelClosed;
+            }
+        }
+        match self.tx.send(MeResponse::Close).await {
+            Ok(()) => RouteResult::Routed,
+            Err(_) => RouteResult::ChannelClosed,
+        }
+    }
 }
 
 struct WriterTable {
@@ -128,6 +170,8 @@ impl BindingInner {
 }
 
 pub struct ConnRegistry {
+    #[cfg(test)]
+    pub(super) unregister_calls: AtomicU64,
     routing: RoutingTable,
     writers: WriterTable,
     hot_binding: HotBindingTable,
@@ -212,6 +256,8 @@ impl ConnRegistry {
         let route_channel_capacity = route_channel_capacity.max(1);
         let (cleanup_tx, cleanup_rx) = mpsc::channel(connection_cleanup_capacity.max(1));
         Self {
+            #[cfg(test)]
+            unregister_calls: AtomicU64::new(0),
             routing: RoutingTable {
                 map: DashMap::new(),
                 byte_budget: DashMap::new(),
@@ -318,7 +364,9 @@ impl ConnRegistry {
     fn register_route(&self) -> (u64, mpsc::Receiver<MeResponse>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.route_channel_capacity);
-        self.routing.map.insert(id, tx);
+        self.routing
+            .map
+            .insert(id, ResponseRoute { tx, removed: None });
         self.routing.byte_budget.insert(
             id,
             Arc::new(Semaphore::new(self.route_byte_permits_per_conn)),
@@ -326,10 +374,30 @@ impl ConnRegistry {
         (id, rx)
     }
 
-    fn remove_route_now(&self, id: u64) {
-        self.routing.map.remove(&id);
-        self.routing.byte_budget.remove(&id);
+    /// Subscribe under the same shard lock as removal, including for a reader
+    /// that received DATA before the connection moved to a different writer.
+    pub(super) fn route_removal(&self, id: u64) -> Option<CancellationToken> {
+        let mut route = self.routing.map.get_mut(&id)?;
+        Some(
+            route
+                .removed
+                .get_or_insert_with(CancellationToken::new)
+                .clone(),
+        )
+    }
+
+    fn remove_route_now(&self, id: u64) -> Option<DetachedRoute> {
+        let route = self.routing.map.remove(&id);
+        let byte_budget = self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);
+        let (_, route) = route?;
+        if let Some(removed) = route.removed {
+            removed.cancel();
+        }
+        Some(DetachedRoute {
+            tx: route.tx,
+            byte_budget: byte_budget?.1,
+        })
     }
 }
 

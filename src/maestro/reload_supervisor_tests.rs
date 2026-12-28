@@ -57,6 +57,7 @@ async fn fixture(request: ReloadRequest) -> ReloadFixture {
         active_runtime,
         control: control.clone(),
         commands,
+        shutdown: CancellationToken::new(),
         config_path: PathBuf::new(),
         quota_store: Arc::new(QuotaStore::default()),
         tls_full_cert_budget: Arc::new(crate::tls_front::cache::TlsFullCertBudget::new()),
@@ -300,8 +301,9 @@ async fn rejected_reload_observes_source_generation_without_activation() {
     ));
 }
 
-#[tokio::test]
-async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
+fn spawn_for_quiesce(
+    config_path: PathBuf,
+) -> (ReloadSupervisorHandle, Arc<ArcSwap<RuntimeGeneration>>) {
     let runtime = test_runtime_generation(1, ProxyConfig::default());
     let active_runtime = Arc::new(ArcSwap::from(runtime.clone()));
     let (control, commands) = ReloadControl::channel(runtime.id);
@@ -309,10 +311,10 @@ async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
     let (runtime_watch_tx, _runtime_watch_rx) = watch::channel(Some(runtime.watch_state()));
     let listener_manager = ListenerManager::empty(active_runtime.clone());
     let handle = ReloadSupervisor::spawn(
-        active_runtime,
-        control.clone(),
+        active_runtime.clone(),
+        control,
         commands,
-        PathBuf::new(),
+        config_path,
         Arc::new(QuotaStore::default()),
         Arc::new(crate::tls_front::cache::TlsFullCertBudget::new()),
         detected_ips_tx,
@@ -325,7 +327,13 @@ async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
         ),
         None,
     );
+    (handle, active_runtime)
+}
 
+#[tokio::test]
+async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
+    let (handle, active_runtime) = spawn_for_quiesce(PathBuf::new());
+    let control = handle.control.clone();
     tokio::time::timeout(Duration::from_secs(1), handle.quiesce())
         .await
         .unwrap();
@@ -338,5 +346,195 @@ async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
         .await;
 
     assert_eq!(result, Err(ReloadSubmitError::MaestroUnavailable));
-    runtime.stop_sessions().await;
+    active_runtime.load_full().stop_sessions().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn quiesce_finishes_when_reserved_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, active_runtime) = spawn_for_quiesce(dir.path().to_path_buf());
+    let control = handle.control.clone();
+    let reservation = control
+        .reserve("candidate".to_string(), ReloadRequest::default())
+        .await
+        .unwrap();
+    let id = control.in_progress().await.unwrap();
+
+    // Paused time advances only once the supervisor is parked waiting for the permit.
+    let mut quiesce = std::pin::pin!(handle.quiesce());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut quiesce)
+            .await
+            .is_err()
+    );
+    assert!(std::fs::write(dir.path(), "invalid target").is_err());
+    drop(reservation);
+
+    tokio::time::timeout(Duration::from_secs(1), quiesce)
+        .await
+        .expect("shutdown waited for a command after the write failed");
+    assert!(control.in_progress().await.is_none());
+    assert!(control.status(id).await.is_none());
+    assert_eq!(active_runtime.load().id, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiesce_joins_after_reservation_was_already_dropped() {
+    let (handle, active_runtime) = spawn_for_quiesce(PathBuf::new());
+    let control = handle.control.clone();
+    let reservation = control
+        .reserve("candidate".to_string(), ReloadRequest::default())
+        .await
+        .unwrap();
+    drop(reservation);
+
+    tokio::time::timeout(Duration::from_secs(1), handle.quiesce())
+        .await
+        .unwrap();
+    assert!(control.in_progress().await.is_none());
+    assert_eq!(active_runtime.load().id, 1);
+}
+
+const QUIESCE_CONFIG: &str = concat!(
+    "[general]\nuse_middle_proxy = false\nmiddle_proxy_nat_probe = false\n",
+    "beobachten = false\n[censorship]\ntls_emulation = false\n",
+);
+
+#[tokio::test(start_paused = true)]
+async fn quiesce_activates_a_reserved_write_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let body = QUIESCE_CONFIG;
+    let config: ProxyConfig = toml::from_str(body).unwrap();
+    let revision =
+        crate::config::observation::source_revision(&[(path.clone(), body.into())].into());
+    let (handle, active_runtime) = spawn_for_quiesce(path.clone());
+    let control = handle.control.clone();
+    let reservation = control
+        .reserve(revision, ReloadRequest::default())
+        .await
+        .unwrap();
+    let mut quiesce = std::pin::pin!(handle.quiesce());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut quiesce)
+            .await
+            .is_err()
+    );
+
+    // Runtime preparation reads the revision on the blocking pool.
+    tokio::time::resume();
+    std::fs::write(&path, body).unwrap();
+    let accepted = reservation.enqueue(Arc::new(config));
+    tokio::time::timeout(Duration::from_secs(5), quiesce)
+        .await
+        .unwrap();
+
+    let observed = control.observation().unwrap().unwrap();
+    assert_eq!(observed.reload_id, accepted.reload_id);
+    assert_eq!(observed.phase, ReloadPhase::Succeeded);
+    assert_eq!(observed.warning_count, 0);
+    assert_eq!(observed.source_generation, Some(1));
+    assert_eq!(observed.activated_generation, Some(2));
+    assert_eq!(observed.retiring_generation, Some(1));
+    assert!(control.in_progress().await.is_none());
+    let active = active_runtime.load_full();
+    assert_eq!(active.id, 2);
+    active.stop_sessions().await;
+    active.stop_background_tasks().await;
+}
+
+async fn wait_for_phase(control: &ReloadControl, id: u64, phase: ReloadPhase) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = control.status(id).await.unwrap();
+            if status.state == phase {
+                assert!(status.warnings.is_empty());
+                return;
+            }
+            assert!(matches!(
+                status.state,
+                ReloadPhase::Accepted
+                    | ReloadPhase::Preparing
+                    | ReloadPhase::Activating
+                    | ReloadPhase::Draining
+            ));
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reload did not reach the expected phase");
+}
+
+#[tokio::test]
+async fn quiesce_preempts_long_drain_and_retires_old_pool_once() {
+    use crate::transport::middle_proxy::admission_test_support::IdlePoolFixture;
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, QUIESCE_CONFIG).unwrap();
+    let config = Arc::new(toml::from_str(QUIESCE_CONFIG).unwrap());
+    let revision = crate::config::observation::source_revision(
+        &[(path.clone(), QUIESCE_CONFIG.into())].into(),
+    );
+    let (handle, active) = spawn_for_quiesce(path);
+    let control = handle.control.clone();
+    let old = active.load_full();
+    let pool = IdlePoolFixture::new(true).await.pool();
+    *old.me_pool_runtime.write().await = Some(pool.clone());
+    let (ready, started) = oneshot::channel();
+    let (keep_open, session) = oneshot::channel::<()>();
+    assert!(old.spawn_session(async move {
+        ready.send(()).unwrap();
+        session.await.unwrap();
+    }));
+    started.await.unwrap();
+
+    let request = ReloadRequest {
+        mode: ReloadMode::Drain,
+        timeout_secs: Some(3_600),
+        ..ReloadRequest::default()
+    };
+    let accepted = control.submit(config, revision, request).await.unwrap();
+    wait_for_phase(&control, accepted.reload_id, ReloadPhase::Draining).await;
+    let committed = active.load_full();
+    assert_eq!(committed.id, 2);
+
+    // Let file-backed preparation finish before switching to virtual time.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert!(!keep_open.is_closed());
+    assert_eq!(pool.shutdown_calls_for_test(), 0);
+    assert_eq!(control.in_progress().await, Some(accepted.reload_id));
+
+    // Session stop, background stop and ME shutdown each have a five-second budget.
+    let manager = tokio::time::timeout(Duration::from_secs(15), handle.quiesce())
+        .await
+        .expect("shutdown waited for the reload drain deadline");
+    assert!(keep_open.is_closed());
+    assert!(!old.spawn_session(async {}));
+    assert_eq!(pool.shutdown_calls_for_test(), 1);
+    assert!(pool.register_connection().await.is_none());
+    assert!(Arc::ptr_eq(&active.load_full(), &committed));
+    assert!(committed.spawn_session(async {}));
+    assert!(control.in_progress().await.is_none());
+    let status = control.status(accepted.reload_id).await.unwrap();
+    assert_eq!(status.state, ReloadPhase::Succeeded);
+    assert!(status.finished_at_epoch_secs.is_some());
+    assert!(status.warnings.is_empty());
+    let observed = control.observation().unwrap().unwrap();
+    assert_eq!(observed.activated_generation, Some(committed.id));
+    assert_eq!(observed.retiring_generation, Some(old.id));
+    assert_eq!(observed.retirement, Some("retired"));
+
+    manager.lock().await.shutdown().await.unwrap();
+    committed.stop_sessions().await;
+    committed.stop_background_tasks().await;
+}
+
+#[path = "reload_supervisor_replay_tests.rs"]
+mod replay_tests;
+
+#[path = "reload_supervisor_retirement_tests.rs"]
+mod retirement_tests;

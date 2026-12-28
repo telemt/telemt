@@ -89,6 +89,8 @@ pub(super) struct MePoolLifecycle {
     cleanup_tasks: TaskTracker,
     cleanup_started: AtomicBool,
     shutdown_started: AtomicBool,
+    #[cfg(test)]
+    shutdown_calls: AtomicUsize,
 }
 
 impl MePoolLifecycle {
@@ -103,6 +105,8 @@ impl MePoolLifecycle {
             cleanup_tasks: TaskTracker::new(),
             cleanup_started: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
+            #[cfg(test)]
+            shutdown_calls: AtomicUsize::new(0),
         }
     }
 
@@ -238,9 +242,10 @@ impl MePoolLifecycle {
 
     /// Joins producers, writers, and cleanup ownership under one deadline.
     pub(super) async fn shutdown_pool(&self, pool: &Arc<MePool>, timeout: Duration) -> bool {
+        #[cfg(test)]
+        self.shutdown_calls.fetch_add(1, Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + timeout;
-        self.begin_shutdown();
-        pool.set_runtime_ready(false);
+        pool.begin_shutdown();
 
         let registrations_stopped =
             Self::wait_until(deadline, self.admission.wait_for_registrations()).await;
@@ -248,8 +253,12 @@ impl MePoolLifecycle {
         self.producer_tasks.close();
         let producers_stopped = Self::wait_until(deadline, self.producer_tasks.wait()).await;
 
-        let close_signals_sent = if tokio::time::Instant::now() < deadline {
-            tokio::time::timeout_at(deadline, pool.shutdown_send_close_conn_all())
+        // Reserve half the remaining time for writer teardown and the lease
+        // cleanup worker, even if the registry is contended during the sweep.
+        let now = tokio::time::Instant::now();
+        let sweep_deadline = now + deadline.saturating_duration_since(now) / 2;
+        let close_sweep_completed = if now < sweep_deadline {
+            tokio::time::timeout_at(sweep_deadline, pool.shutdown_send_close_conn_all())
                 .await
                 .is_ok()
         } else {
@@ -269,7 +278,7 @@ impl MePoolLifecycle {
 
         registrations_stopped
             && producers_stopped
-            && close_signals_sent
+            && close_sweep_completed
             && writers_stopped
             && cleanup_stopped
     }
@@ -298,10 +307,25 @@ impl MePool {
         self.lifecycle.shutdown_pool(self, timeout).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn shutdown_calls_for_test(&self) -> usize {
+        self.lifecycle.shutdown_calls.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_tracker_for_test(&self) -> &TaskTracker {
+        &self.lifecycle.writer_tasks
+    }
+
     /// Terminally closes ME task admission without waiting for asynchronous teardown.
     pub(crate) fn begin_shutdown(&self) {
         self.lifecycle.begin_shutdown();
         self.set_runtime_ready(false);
+        self.nat_runtime.discovery.retire_bound_contexts();
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.lifecycle.shutdown_started.load(Ordering::Acquire)
     }
 }
 
@@ -346,3 +370,6 @@ mod tests {
 // Cleanup reservations must remain cancellation-safe under capacity pressure.
 #[cfg(test)]
 mod connection_tests;
+
+#[cfg(test)]
+mod shutdown_tests;

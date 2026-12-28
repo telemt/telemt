@@ -175,6 +175,11 @@ impl Default for GeneralConfig {
 }
 
 impl GeneralConfig {
+    /// Preserve the original value for config reads and apply the legacy floor only at use.
+    pub(crate) fn effective_me_c2me_channel_capacity(&self) -> usize {
+        self.me_c2me_channel_capacity.max(128)
+    }
+
     /// Resolve the active updater interval for ME infrastructure refresh tasks.
     /// `update_every` has priority, otherwise legacy proxy_*_auto_reload_secs are used.
     pub fn effective_update_every_secs(&self) -> u64 {

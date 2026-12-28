@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use crate::stats::Stats;
 
+mod socks5_logging;
+
 const TEST_SHADOWSOCKS_URL: &str =
     "ss://2022-blake3-aes-256-gcm:MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE=@127.0.0.1:8388";
 

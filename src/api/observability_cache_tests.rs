@@ -25,7 +25,7 @@ async fn late_edge_recompute_cannot_contaminate_new_generation_reads() {
     let fixture = Fixture::new(false);
     let old_cfg = enabled_config(&fixture);
     let old_runtime = test_runtime_generation(1, old_cfg.clone());
-    let old_request = fixture.shared.for_runtime(&old_runtime);
+    let old_request = fixture.shared.process.for_runtime(&old_runtime);
     let (release, resume) = tokio::sync::oneshot::channel();
     // A request already pinned to generation 1 finishes after generation 2's
     // handler has invalidated the shared caches.
@@ -72,6 +72,7 @@ async fn late_minimal_cache_publication_is_not_served_by_new_generation() {
     let cfg = enabled_config(&fixture);
     let old_request = fixture
         .shared
+        .process
         .for_runtime(&test_runtime_generation(1, cfg.clone()));
     let payload = build_minimal_all_data(&old_request, &cfg.server.api)
         .await
@@ -102,7 +103,7 @@ async fn edge_cache_respects_ttl_zero_expiry_top_n_and_recompute_contention() {
     let mut cfg = enabled_config(&fixture);
     cfg.server.api.runtime_edge_top_n = 1;
     let runtime = test_runtime_generation(1, cfg.clone());
-    let request = fixture.shared.for_runtime(&runtime);
+    let request = fixture.shared.process.for_runtime(&runtime);
     request.stats.add_user_octets_from("alice", 20);
     request.stats.add_user_octets_from("bob", 10);
     let fresh = build_runtime_connections_summary_data(&request, &cfg)
@@ -135,6 +136,7 @@ async fn edge_cache_respects_ttl_zero_expiry_top_n_and_recompute_contention() {
     assert!(stale.cache.stale_cache_used);
     let new_request = fixture
         .shared
+        .process
         .for_runtime(&test_runtime_generation(2, cfg.clone()));
     let unavailable = build_runtime_connections_summary_data(&new_request, &cfg).await;
     assert_eq!(unavailable.reason, Some("source_unavailable"));
@@ -168,6 +170,7 @@ async fn minimal_cache_checks_generation_expiry_and_zero_ttl() {
     let mut cfg = enabled_config(&fixture);
     let request = fixture
         .shared
+        .process
         .for_runtime(&test_runtime_generation(1, cfg.clone()));
     let payload = build_minimal_all_data(&request, &cfg.server.api)
         .await

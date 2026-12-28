@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ProxyConfig;
 use crate::ip_tracker::UserIpTracker;
-use crate::maestro::control_plane::ProcessControlPlane;
+use crate::maestro::control_plane::{ProcessControlPlane, accept_with_backoff};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::proxy::shared_state::ProxySharedState;
 use crate::stats::Stats;
@@ -138,6 +137,17 @@ fn bind_metrics_listener(
     TcpListener::from_std(socket.into())
 }
 
+fn metrics_peer_allowed(peer: SocketAddr, config: &ProxyConfig) -> bool {
+    let whitelist = &config.server.metrics_whitelist;
+    // Dual-stack sockets can match both an explicit IPv6 CIDR and the mapped IPv4 address.
+    let ip = peer.ip();
+    let canonical = ip.to_canonical();
+    whitelist.is_empty()
+        || whitelist
+            .iter()
+            .any(|net| net.contains(ip) || net.contains(canonical))
+}
+
 async fn serve_listener(
     listener: TcpListener,
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
@@ -148,25 +158,15 @@ async fn serve_listener(
     let connection_permits = Arc::new(Semaphore::new(METRICS_MAX_CONTROL_CONNECTIONS));
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Metrics accept error");
-                continue;
-            }
-        };
+        let (stream, peer) = accept_with_backoff(
+            || listener.accept(),
+            |error| warn!(error = %error, "Metrics accept error"),
+        )
+        .await;
 
         let runtime = active_runtime.load_full();
         let config = runtime.config();
-        // Dual-stack sockets report IPv4 peers as mapped IPv6 addresses.
-        // Keep explicit IPv6 CIDRs valid while also matching the underlying IPv4 address.
-        if !config.server.metrics_whitelist.is_empty()
-            && !config
-                .server
-                .metrics_whitelist
-                .iter()
-                .any(|net| net.contains(peer.ip()) || net.contains(peer.ip().to_canonical()))
-        {
+        if !metrics_peer_allowed(peer, &config) {
             debug!(peer = %peer, "Metrics request denied by whitelist");
             continue;
         }
@@ -195,6 +195,7 @@ async fn serve_listener(
                 async move {
                     handle(
                         req,
+                        peer,
                         &runtime,
                         &web_publication,
                         tls_full_cert_budget.as_ref(),
@@ -226,16 +227,23 @@ async fn serve_listener(
 
 async fn handle<B>(
     req: Request<B>,
+    peer: SocketAddr,
     runtime: &RuntimeGeneration,
     web_publication: &crate::web::control::WebRuntimePublication,
     tls_full_cert_budget: &TlsFullCertBudget,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> std::io::Result<Response<Full<Bytes>>> {
+    // A keep-alive connection can outlive a generation. Authorize the same snapshot we render.
+    let config = runtime.config();
+    if !metrics_peer_allowed(peer, &config) {
+        // A service error closes the connection without sending an HTTP response.
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+
     let stats = &runtime.stats;
     let beobachten = &runtime.beobachten;
     let shared_state = &runtime.proxy_shared;
     let ip_tracker = &runtime.ip_tracker;
     let tls_cache = runtime.tls_cache.as_deref();
-    let config = runtime.config();
 
     if req.uri().path() == "/metrics" {
         let me_hardswap = match runtime.current_me_pool().await {

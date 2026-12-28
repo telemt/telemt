@@ -616,7 +616,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_route_channel_capacity
   - **Constraints / validation**: Must be within `1..=8192`.
-  - **Description**: Capacity of per-connection ME response route channel.
+  - **Description**: Number of ME response slots per connection. Each [fairshare](#me_route_fairshare_enabled) queue also has a DATA budget of 2 KiB per slot, clamped to 64 KiB–2 MiB. A single payload over this limit closes that connection. If the payload fits only after older DATA drains, the scheduler gets one pass to make room. The connection closes if admission still fails or the scheduler discards a preceding frame. Even a healthy receiver can hit this limit when a burst arrives before the scheduler grants enough bytes to dispatch the first frame. At 768 slots this can happen with 1.5 MiB followed immediately by 4 bytes.
   - **Example**:
 
     ```toml
@@ -625,7 +625,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_c2me_channel_capacity
   - **Constraints / validation**: Must be within `1..=8192`.
-  - **Description**: Capacity of per-client command queue (client reader -> ME sender).
+  - **Description**: Command slots per client from the client reader to the ME sender. Values from `1` through `127` stay in the configuration and use `128` slots at runtime. In that case Telemt logs the configured and effective capacities once at startup and once per activated generation on reload. The byte budget allows four 16 KiB permits per effective slot, with enough permits for at least one [maximum frame](#max_client_frame).
   - **Example**:
 
     ```toml
@@ -634,7 +634,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_c2me_send_timeout_ms
   - **Constraints / validation**: `0..=60000` (milliseconds).
-  - **Description**: Maximum wait for enqueueing client->ME commands when the per-client queue is full (`0` keeps legacy unbounded wait).
+  - **Description**: One timeout per client-to-ME command. After rate limiting and quota checks, DATA shares this time across the byte permits and a queue slot. With `4000`, spending 3500 ms on permits leaves 500 ms for the slot. Close gets its own timeout for a slot. The subsequent ME writer wait is separate. `0` disables the admission timeout. Session cancellation still applies. Closing the receiver ends a slot wait.
   - **Example**:
 
     ```toml
@@ -643,7 +643,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     ```
 ## me_reader_route_data_wait_ms
   - **Constraints / validation**: `0..=20` (milliseconds).
-  - **Description**: Bounded wait for routing ME DATA to per-connection queue (`0` = no wait).
+  - **Description**: Sets the ME reader's DATA wait with or without fairshare. Each dispatch can make up to three attempts, yielding between them. Each attempt gets this wait twice, first for byte permits and then for a slot in the connection's queue. At the default `2` ms, three slot timeouts alone add up to 6 ms. `0` skips both waits. With fairshare off and no pending DATA in its queue, three failed attempts close only the affected session, even with backpressure off. ACKs never wait and can be dropped on a full queue without closing the session.
   - **Example**:
 
     ```toml
@@ -1151,7 +1151,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_backpressure_enabled
   - **Constraints / validation**: `bool`.
-  - **Description**: Enables channel-pressure-aware route send timeouts.
+  - **Description**: Enables fairshare overload controls. Under pressure the scheduler can reject or discard DATA and close stalled flows. With either setting the ME reader uses [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms) for DATA.
   - **Example**:
 
     ```toml
@@ -1160,7 +1160,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_fairshare_enabled
   - **Constraints / validation**: `bool`.
-  - **Description**: Enables fair-share routing admission across writer workers.
+  - **Description**: Enables fairshare scheduling in each ME reader. Each dispatch uses [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). A blocked frame can stay queued for another pass. With no incoming traffic the retry timer uses the same value with a minimum of 1 ms. When a reload disables fairshare, each flow with pending DATA keeps using its queue until it drains. Other flows use ordinary routing. When the ME peer closes a flow, Telemt allows up to 250 ms in total to enqueue pending DATA in order and then the close notification. If the queue stays blocked, the relay reports a lost connection. Other flows can continue during this wait.
   - **Example**:
 
     ```toml
@@ -1169,7 +1169,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_backpressure_base_timeout_ms
   - **Constraints / validation**: Must be within `1..=5000` (milliseconds).
-  - **Description**: Base backpressure timeout in milliseconds for ME route-channel send.
+  - **Description**: Only `ConnRegistry::route` uses this timeout for byte permits and for a queue slot below the occupancy threshold. To change the ME reader's DATA wait, set [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms).
   - **Example**:
 
     ```toml
@@ -1178,7 +1178,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_backpressure_high_timeout_ms
   - **Constraints / validation**: Must be within `1..=5000` (milliseconds) and `>= me_route_backpressure_base_timeout_ms`.
-  - **Description**: High backpressure timeout in milliseconds when queue occupancy is above watermark.
+  - **Description**: Only `ConnRegistry::route` uses this timeout for a queue slot at or above the occupancy threshold. The ME reader uses [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms) even when the queue is full.
   - **Example**:
 
     ```toml
@@ -1187,7 +1187,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     ```
 ## me_route_backpressure_high_watermark_pct
   - **Constraints / validation**: Must be within `1..=100` (percent).
-  - **Description**: Queue occupancy percent threshold for switching to high backpressure timeout.
+  - **Description**: For DATA the ME reader records one `telemt_me_route_drop_queue_full_profile_total` event per dispatch that exhausts its retries. A slot timeout counts as `high` if occupancy at the start of the final slot wait meets or exceeds this threshold, otherwise `base`. With zero wait, a full queue counts as `base`. Failure to reserve enough bytes counts as `high` even with zero wait. The reader keeps the wait set by [`me_reader_route_data_wait_ms`](#me_reader_route_data_wait_ms). Only `ConnRegistry::route` switches timeouts at this threshold.
   - **Example**:
 
     ```toml
@@ -1952,7 +1952,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
 | [`client_mss_prefix`](#client_mss_prefix) | `String` | `""` | `✘` |
 | [`proxy_protocol`](#proxy_protocol) | `bool` | `false` | `✘` |
 | [`proxy_protocol_header_timeout_ms`](#proxy_protocol_header_timeout_ms) | `u64` | `500` | `✘` |
-| [`proxy_protocol_trusted_cidrs`](#proxy_protocol_trusted_cidrs) | `IpNetwork[]` | `[]` | `✘` |
+| [`proxy_protocol_trusted_cidrs`](#proxy_protocol_trusted_cidrs) | `IpNetwork[]` | `["0.0.0.0/0", "::/0"]` | `✘` |
 | [`metrics_port`](#metrics_port) | `u16` | — | `✘` |
 | [`metrics_listen`](#metrics_listen) | `String` | — | `✘` |
 | [`metrics_whitelist`](#metrics_whitelist) | `IpNetwork[]` | `["127.0.0.1/32", "::1/128"]` | `✘` |
@@ -2088,7 +2088,7 @@ A valid public SOCKS `BND.ADDR/BND.PORT` with a nonzero port supplies the comple
     - If omitted, defaults to trust-all CIDRs (`0.0.0.0/0` and `::/0`).
       > In production behind HAProxy/nginx, prefer setting explicit trusted CIDRs instead of relying on this fallback.
     - If explicitly set to an empty array, all PROXY headers are rejected.
-  - **Description**: Trusted source CIDRs allowed to provide PROXY protocol headers (security control).
+  - **Description**: Telemt checks the direct TCP peer in its original address family before accepting a PROXY header. An IPv4-mapped IPv6 peer requires a matching IPv6 CIDR. Telemt normalizes the client address from an accepted header and preserves its port. Native IPv6 listeners use `IPV6_V6ONLY`.
   - **Example**:
 
     ```toml
@@ -2121,6 +2121,8 @@ With only `metrics_port`, Telemt attempts IPv4 and IPv6 loopback binds. `metrics
 
 Authorization checks the immediate peer IP in its original form and, for IPv4-mapped IPv6, its canonical IPv4 form. Explicit IPv6 CIDRs remain valid. Forwarded headers do not grant access.
 
+Telemt checks the list when accepting a connection and on each request to `/metrics` or `/beobachten`. Once a reload activates a new generation, its list applies to the next request even on an existing keep-alive connection. If the list excludes the peer, Telemt closes the connection without an HTTP response. An explicit empty list (`[]`) allows all peers.
+
   - **Constraints / validation**: `IpNetwork[]`.
   - **Description**: CIDR whitelist for metrics endpoint access.
   - **Example**:
@@ -2141,7 +2143,7 @@ Authorization checks the immediate peer IP in its original form and, for IPv4-ma
     ```
 ## accept_permit_timeout_ms
   - **Constraints / validation**: `0..=60000` (milliseconds). `0` keeps legacy unbounded wait behavior.
-  - **Description**: Maximum wait for acquiring a connection-slot permit before the accepted connection is dropped.
+  - **Description**: Maximum wait for a free connection slot. On generation handover, Telemt closes native TCP and Unix sockets still waiting for a slot in the old generation, even with `0`. These closures do not count as permit timeouts.
   - **Example**:
 
     ```toml
@@ -2318,7 +2320,7 @@ and [Python client guide](../Architecture/API/PYTHON_CLIENT.md).
     ```
 ## whitelist
   - **Constraints / validation**: `IpNetwork[]`.
-  - **Description**: CIDR whitelist allowed to access API.
+  - **Description**: The API matches the direct TCP peer in its original address family and ignores forwarding headers. On a dual-stack socket, `::ffff:127.0.0.1` requires a matching IPv6 CIDR. An empty list allows all peers through the IP check. Configured header authentication still applies.
   - **Example**:
 
     ```toml
@@ -2648,7 +2650,7 @@ This is a packet-shape heuristic, not authenticated Apple-device detection. IPv4
 
 ## web_trusted_proxy_cidrs (server.listeners)
   - **Constraints / validation**: WEB-only non-empty CIDR array. A `/0` network is rejected. It is invalid on an MTProxy listener.
-  - **Description**: Trust boundary for the immediate NGINX or HAProxy peer. List only addresses that can connect directly to this listener; never expose the plain listener to an untrusted network.
+  - **Description**: List only the immediate NGINX or HAProxy peers in their socket address family. WEB IPv6 listeners use `IPV6_V6ONLY`. Duplicate `X-Forwarded-For` headers and comma-separated lists are rejected even from trusted peers. Keep the plain listener on a trusted network.
 
 
 # [web]
@@ -3109,7 +3111,7 @@ The process must already have `web.allow_wildcard_hosts` enabled before a patch 
     ```
 ## tls_fetch
   - **Constraints / validation**: Table. See `[censorship.tls_fetch]` section below.
-  - **Description**: TLS-front metadata fetch strategy settings (bootstrap + refresh behavior for TLS emulation data).
+  - **Description**: Controls how Telemt fetches TLS-front metadata at startup and during refreshes. Cached profiles stay on a 4–8 hour refresh schedule even when another domain still uses the default profile. Only domains using the default profile get extra retries. The first retry is scheduled after 15–30 seconds. The retry window doubles until it reaches 5–10 minutes.
   - **Example**:
 
     ```toml
@@ -3545,7 +3547,7 @@ If your backend or network is very bandwidth-constrained, reduce cap first. If p
     ```
 ## total_budget_ms
   - **Constraints / validation**: Must be `> 0` (milliseconds).
-  - **Description**: Total wall-clock budget across all TLS-fetch attempts (ms).
+  - **Description**: All domains in a TLS profile batch share this time budget (ms). Each runtime generation fetches up to eight domains at once. On timeout, cached profiles remain available. In batches larger than eight, the first eight domains then move to the back of the queue. A generation reload prioritizes missing profiles and still requires a non-default profile for every domain.
   - **Example**:
 
     ```toml
@@ -3755,7 +3757,7 @@ If your backend or network is very bandwidth-constrained, reduce cap first. If p
     - connection from user `alice` and source `198.51.100.10` -> allowed by this rule set (no match)
 ## replay_check_len
   - **Constraints / validation**: `usize`.
-  - **Description**: Replay-protection storage length (number of entries tracked for duplicate detection).
+  - **Description**: MTProto handshakes and TLS digests each have 64 shards. Each shard holds up to `max(1, floor(replay_check_len / 64))` entries, including pending TLS claims. A full shard can evict older entries before their time window ends.
   - **Example**:
 
     ```toml
@@ -3764,7 +3766,9 @@ If your backend or network is very bandwidth-constrained, reduce cap first. If p
     ```
 ## replay_window_secs
   - **Constraints / validation**: `u64`.
-  - **Description**: Replay-protection time window in seconds.
+  - **Description**: Replay window in seconds for MTProto handshakes. Zero disables retention for these handshakes. The TLS digest window has a minimum of 120 seconds.
+
+    An `instant` or `drain` reload preserves the original expiry times if usernames, their secrets, `replay_check_len`, `replay_window_secs` and `ignore_time_skew` match the active configuration. Otherwise the new generation starts with an empty replay cache.
   - **Example**:
 
     ```toml
@@ -3785,6 +3789,8 @@ If your backend or network is very bandwidth-constrained, reduce cap first. If p
 ## user_rate_limits
   - **Constraints / validation**: Table `username -> { up_bps, down_bps }`. Each direction must be within `0..=100000000000`; `0` means unlimited for that direction, and at least one direction must be non-zero.
   - **Description**: Per-user bandwidth caps in bits/sec for upload (`up_bps`) and download (`down_bps`).
+
+    Each direction has a separate budget. For a positive rate `r` in bit/s, the limiter allows `max(1, floor(r / 400))` whole bytes per 20 ms interval. Unused and fractional bytes do not carry over. Rates from `1` through `799` all allow one byte per interval (400 bit/s under continuous demand). At `800` the budget rises to two bytes. Choose multiples of 400 bit/s to avoid rounding. A relay may send a bounded burst and wait before forwarding more data.
   - **Example**:
 
     ```toml
@@ -3795,6 +3801,8 @@ If your backend or network is very bandwidth-constrained, reduce cap first. If p
   - **API**: `GET/PATCH /v1/access/policy` exposes this field. Omission preserves it; scalar `null` restores the type default. For `cidr_rate_limits`, a map merges keys, a null entry deletes one rule, and whole-map `null` clears all rules. Rate objects replace both directions, in bits per second. Publication uses the watcher; the response separates `desired` and `effective` snapshots.
   - **Constraints / validation**: Table `CIDR or auto-template -> { up_bps, down_bps }`. Each direction must be within `0..=100000000000`; `0` means unlimited for that direction, and at least one direction must be non-zero. Explicit CIDR keys must parse as `IpNetwork`; auto-template keys must be `*4/N` (`N=0..32`), `*6/N` (`N=0..128`), or `*/N` (`N=0..32`). Duplicate normalized auto-templates are rejected.
   - **Description**: Source-subnet bandwidth caps applied alongside per-user limits. Explicit CIDR rules use longest-prefix-wins and take priority over auto-templates. Auto-templates create buckets lazily per matched source subnet: `*4/N` for IPv4, `*6/N` for IPv6, and `*/N` as a dual-stack shorthand where IPv4 uses `/N` and IPv6 uses `/(N * 4)`.
+
+    The [same rounding](#user_rate_limits) applies to the subnet total before users share it. A one-byte budget can serve only one user per interval. Setting one direction to `0` leaves any per-user limit in force.
   - **Example**:
 
     ```toml

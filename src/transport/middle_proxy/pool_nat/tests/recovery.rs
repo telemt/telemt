@@ -140,6 +140,7 @@ async fn accept_handshake(
         u16::from_le_bytes(encrypted[20..22].try_into().unwrap()),
         client_port
     );
+    assert_eq!(&encrypted[28..32], &server_ip);
     assert_eq!(
         u16::from_le_bytes(encrypted[32..34].try_into().unwrap()),
         server_port
@@ -153,6 +154,29 @@ async fn accept_handshake(
     .unwrap();
     stream.write_all(&encrypted).await.unwrap();
     Some(stream)
+}
+
+/// Check the reflected source and original destination on a real Direct TCP connection.
+pub(in crate::transport::middle_proxy::pool_nat) async fn check_bound_handshake(
+    pool: &Arc<MePool>,
+    bind_ip: IpAddr,
+    reflection: SocketAddr,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = listener.local_addr().unwrap();
+    let (stream, _, egress) = pool.connect_tcp(destination, Some(2)).await.unwrap();
+    let (peer, source) = listener.accept().await.unwrap();
+    assert_eq!(source.ip(), bind_ip);
+    assert_eq!(stream.local_addr().unwrap(), source);
+    assert_eq!(stream.peer_addr().unwrap(), destination);
+    assert_eq!(egress.unwrap().direct_bind_ip, Some(bind_ip));
+    assert_ne!(source.port(), reflection.port());
+    let (client, server) = tokio::join!(
+        pool.handshake_only(stream, destination, egress, &pool.rng),
+        accept_handshake(peer, destination.ip(), reflection.ip()),
+    );
+    assert!(server.is_some());
+    assert_eq!(client.unwrap().source_ip, reflection.ip());
 }
 
 async fn suppressed_pool_recovers_after_delayed_discovery(http_slow: bool) {

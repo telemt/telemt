@@ -195,7 +195,7 @@ mod real_bug_stress_tests;
 
 #[cfg(test)]
 #[path = "tests/handshake_timing_manual_bench_tests.rs"]
-mod timing_manual_bench_tests;
+pub(crate) mod timing_manual_bench_tests;
 
 #[cfg(test)]
 #[path = "tests/handshake_key_material_zeroization_security_tests.rs"]

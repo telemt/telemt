@@ -67,6 +67,16 @@ pub(super) struct ScheduleWork {
     removed: bool,
 }
 
+impl ScheduleWork {
+    fn remove_user(&mut self, user: &str) -> bool {
+        let deadline = self.by_user.remove(user);
+        if let Some(old) = deadline {
+            self.due.remove(&(old, user.to_owned()));
+        }
+        self.dirty.remove(user) || deadline.is_some()
+    }
+}
+
 /// Consistent control-plane status; no calendar work runs on the relay path.
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct QuotaScheduleStatus {
@@ -106,16 +116,10 @@ impl QuotaStore {
     /// Detects API fences or rejected snapshots needing new source evidence.
     pub(crate) fn has_fresh_schedules(&self) -> bool {
         self.users.iter().any(|entry| {
-            entry
-                .value()
-                .state
-                .lock()
-                .current
-                .as_ref()
-                .is_some_and(|account| {
-                    let schedule = account.counters.schedule.lock();
-                    schedule.fresh.is_some() || schedule.needs_source_refresh
-                })
+            entry.value().current.as_ref().is_some_and(|account| {
+                let schedule = account.counters.schedule.lock();
+                schedule.fresh.is_some() || schedule.needs_source_refresh
+            })
         })
     }
 
@@ -133,10 +137,7 @@ impl QuotaStore {
     fn schedule_index(&self, user: &str, target: Option<&UserQuotaHandle>) {
         let schedule = target.map(|handle| handle.counters.schedule.lock().clone());
         let mut work = self.schedule_work.lock();
-        if let Some(old) = work.by_user.remove(user) {
-            work.due.remove(&(old, user.to_owned()));
-        }
-        work.dirty.remove(user);
+        work.remove_user(user);
         if let Some(state) = schedule {
             if state.pending {
                 work.dirty.insert(user.to_owned());
@@ -156,16 +157,11 @@ impl QuotaStore {
         self.schedule_notify.notify_one();
     }
 
-    /// Discards retired work; the next checkpoint removes its durable entry.
+    /// Discards retired work under the user shard. Notify after releasing it.
     pub(super) fn schedule_retired(&self, user: &str, retained_metadata: bool) {
-        let had_schedule = {
-            let work = self.schedule_work.lock();
-            work.by_user.contains_key(user) || work.dirty.contains(user)
-        };
-        if had_schedule || retained_metadata {
-            self.schedule_work.lock().removed = true;
-        }
-        self.schedule_index(user, None);
+        let mut work = self.schedule_work.lock();
+        let had_schedule = work.remove_user(user);
+        work.removed |= had_schedule || retained_metadata;
     }
 
     /// Attaches legacy/startup metadata without changing the loaded byte counter.
@@ -376,23 +372,14 @@ impl QuotaStore {
     pub(crate) fn configured_quota_users(&self) -> BTreeSet<String> {
         self.users
             .iter()
-            .filter_map(|entry| {
-                entry
-                    .value()
-                    .state
-                    .lock()
-                    .current
-                    .as_ref()
-                    .map(|_| entry.key().clone())
-            })
+            .filter_map(|entry| entry.value().current.as_ref().map(|_| entry.key().clone()))
             .collect()
     }
 
     /// Resolves current ownership without creating a legacy account for a tombstone.
     pub(crate) fn current_handle(&self, user: &str) -> Option<UserQuotaHandle> {
         let slot = self.users.get(user)?;
-        let state = slot.state.lock();
-        let account = state.current.as_ref()?;
+        let account = slot.current.as_ref()?;
         Some(UserQuotaHandle {
             incarnation: account.incarnation,
             counters: Arc::clone(&account.counters),

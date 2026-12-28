@@ -4,7 +4,7 @@ use crate::protocol::constants::{ProtoTag, TLS_RECORD_HANDSHAKE, TLS_VERSION};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-fn make_valid_mtproto_handshake(
+pub(crate) fn make_valid_mtproto_handshake(
     secret_hex: &str,
     proto_tag: ProtoTag,
     dc_idx: i16,

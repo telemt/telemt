@@ -1911,7 +1911,7 @@ fn wrap_tls_ccs_record() -> Vec<u8> {
     record
 }
 
-fn make_valid_mtproto_handshake(
+pub(crate) fn make_valid_mtproto_handshake(
     secret_hex: &str,
     proto_tag: ProtoTag,
     dc_idx: i16,

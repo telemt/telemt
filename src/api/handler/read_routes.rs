@@ -213,7 +213,7 @@ pub(super) async fn handle(
                 Some(runtime_cfg.as_ref()),
             )
             .await;
-            Ok(success_response(StatusCode::OK, users, revision))
+            Ok(sensitive_success_response(StatusCode::OK, users, revision))
         }
         ("GET", "/v1/stats/users/quota") => {
             let revision = current_revision(&shared.config_path).await?;

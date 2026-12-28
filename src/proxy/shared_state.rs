@@ -199,6 +199,11 @@ impl ProxySharedState {
             .ok()
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn available_masking_permits(&self) -> usize {
+        self.masking_fallback_permits.available_permits()
+    }
+
     pub(crate) fn is_user_enabled(&self, user: &str) -> bool {
         self.user_admission.is_user_enabled(user)
     }

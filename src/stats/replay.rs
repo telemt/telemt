@@ -75,6 +75,7 @@ pub struct ReplayChecker {
     additions: AtomicU64,
     capacity_rejections: AtomicU64,
     cleanups: AtomicU64,
+    cleanup_owner: tokio::sync::Mutex<()>,
     next_claim_token: AtomicU64,
 }
 
@@ -280,6 +281,7 @@ impl ReplayChecker {
             additions: AtomicU64::new(0),
             capacity_rejections: AtomicU64::new(0),
             cleanups: AtomicU64::new(0),
+            cleanup_owner: tokio::sync::Mutex::new(()),
             next_claim_token: AtomicU64::new(1),
         }
     }
@@ -449,6 +451,9 @@ impl ReplayChecker {
     }
 
     pub async fn run_periodic_cleanup(&self) {
+        // Only maintenance tasks contend here. Cancelling the owning generation
+        // releases the guard to the next one without duplicating scans during drain.
+        let _owner = self.cleanup_owner.lock().await;
         let interval = if self.window.as_secs() > 60 {
             Duration::from_secs(30)
         } else {

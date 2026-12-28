@@ -21,7 +21,7 @@ pub(super) fn decrement_atomic_saturating(counter: &AtomicU64, by: u64) {
             return;
         }
         let next = current.saturating_sub(by);
-        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+        match counter.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
             Ok(_) => return,
             Err(actual) => current = actual,
         }
@@ -35,6 +35,8 @@ pub(super) fn now_epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Zero is the unlimited sentinel. Each positive rate must allow progress
+/// even below one byte per epoch. Fractional bytes never carry over.
 pub(super) fn bytes_per_epoch(bps: u64) -> u64 {
     if bps == 0 {
         return 0;
@@ -55,6 +57,11 @@ pub(super) fn auto_cidr_bucket_key(ip: IpAddr, prefix_len: u8) -> Option<String>
 }
 
 pub(super) fn current_epoch() -> u64 {
+    #[cfg(test)]
+    if let Ok(epoch) = tests::EPOCH.try_with(|&epoch| epoch) {
+        return epoch;
+    }
+
     let start = limiter_epoch_start();
     let elapsed_ms = start.elapsed().as_millis() as u64;
     elapsed_ms / FAIR_EPOCH_MS + 1

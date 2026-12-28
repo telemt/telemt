@@ -100,15 +100,18 @@ pub struct GeneralConfig {
     /// Capacity of per-connection ME response route channel.
     #[serde(default = "default_me_route_channel_capacity")]
     pub me_route_channel_capacity: usize,
-    /// Capacity of per-client command queue from client reader to ME sender task.
+    /// Per-client command slots from the client reader to the ME sender.
+    /// Values from 1 through 127 are preserved in config and use 128 slots at runtime.
     #[serde(default = "default_me_c2me_channel_capacity")]
     pub me_c2me_channel_capacity: usize,
-    /// Maximum wait in milliseconds for enqueueing C2ME commands when the queue is full.
-    /// `0` keeps legacy unbounded wait behavior.
+    /// One timeout in milliseconds per client-to-ME command after shaping and quota checks.
+    /// DATA shares it across byte permits and a queue slot. Close waits only for a slot.
+    /// `0` disables the admission timeout.
     #[serde(default = "default_me_c2me_send_timeout_ms")]
     pub me_c2me_send_timeout_ms: u64,
-    /// Bounded wait in milliseconds for routing ME DATA to per-connection queue.
-    /// `0` keeps non-blocking routing; values >0 enable bounded wait for compatibility.
+    /// ME reader DATA wait in milliseconds with or without fairshare. Each of up to three
+    /// attempts per dispatch gets this wait separately for byte permits and a queue slot.
+    /// `0` checks both without waiting. Fairshare can retry a dispatch later.
     #[serde(default = "default_me_reader_route_data_wait_ms")]
     pub me_reader_route_data_wait_ms: u64,
     /// Maximum number of ME->Client responses coalesced before flush.
@@ -292,19 +295,26 @@ pub struct GeneralConfig {
     /// SOCKS-bound KDF policy for Middle-End handshake.
     #[serde(default)]
     pub me_socks_kdf_policy: MeSocksKdfPolicy,
-    /// Enable route-level ME backpressure controls in reader fairness path.
+    /// Enable fairshare overload controls, including shedding DATA and closing stalled flows.
+    /// The ME reader still uses `me_reader_route_data_wait_ms` for DATA.
     #[serde(default = "default_me_route_backpressure_enabled")]
     pub me_route_backpressure_enabled: bool,
-    /// Enable worker-local fairshare scheduler for ME reader routing.
+    /// Schedule flows fairly in each ME reader. Queued DATA can be retried in later passes.
+    /// Each dispatch uses `me_reader_route_data_wait_ms`.
+    /// Disabling fairshare on reload keeps each existing DATA queue in use until it drains.
     #[serde(default = "default_me_route_fairshare_enabled")]
     pub me_route_fairshare_enabled: bool,
-    /// Base backpressure timeout in milliseconds for ME route channel send.
+    /// Base wait in milliseconds for byte permits and below-threshold queue sends in
+    /// `ConnRegistry::route` only. ME reader DATA uses `me_reader_route_data_wait_ms`.
     #[serde(default = "default_me_route_backpressure_base_timeout_ms")]
     pub me_route_backpressure_base_timeout_ms: u64,
-    /// High backpressure timeout in milliseconds when queue occupancy is above watermark.
+    /// Queue send timeout in milliseconds at or above the occupancy threshold in
+    /// `ConnRegistry::route` only. ME reader DATA uses `me_reader_route_data_wait_ms`.
     #[serde(default = "default_me_route_backpressure_high_timeout_ms")]
     pub me_route_backpressure_high_timeout_ms: u64,
-    /// Queue occupancy percent threshold for high backpressure timeout.
+    /// Queue occupancy percentage at which a timed slot failure counts as `high`.
+    /// Only `ConnRegistry::route` switches timeouts. ME reader DATA keeps
+    /// `me_reader_route_data_wait_ms`.
     #[serde(default = "default_me_route_backpressure_high_watermark_pct")]
     pub me_route_backpressure_high_watermark_pct: u8,
     /// Health monitor interval in milliseconds while writer coverage is degraded.

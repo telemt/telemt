@@ -75,6 +75,7 @@ async fn shared_fixture(
         active_runtime: active_runtime.clone(),
         control: control.clone(),
         commands,
+        shutdown: CancellationToken::new(),
         config_path: PathBuf::new(),
         quota_store: store.clone(),
         tls_full_cert_budget: Arc::new(crate::tls_front::cache::TlsFullCertBudget::new()),

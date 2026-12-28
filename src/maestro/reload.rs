@@ -290,6 +290,7 @@ impl ReloadControl {
         self.status_store.get(reload_id)
     }
 
+    #[cfg(test)]
     /// Returns the identifier of the currently active reload.
     pub(crate) async fn in_progress(&self) -> Option<u64> {
         self.status_store.state.lock().active_reload_id
@@ -374,6 +375,11 @@ impl Drop for ReloadReservation {
 }
 
 impl ReloadCommandReceiver {
+    /// Stops new reservations while allowing an outstanding permit to send or drop.
+    pub(super) fn close(&mut self) {
+        self.command_rx.close();
+    }
+
     /// Receives the next accepted reload command.
     pub(crate) async fn recv(&mut self) -> Option<ReloadCommand> {
         self.command_rx.recv().await

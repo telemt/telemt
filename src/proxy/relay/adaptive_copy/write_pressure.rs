@@ -28,38 +28,28 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for WritePressureIo<W> {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if !buffer.is_empty() {
+        // copy_with_flush retries the same slice until Ready. A short write
+        // advances the reader, so its remaining suffix is a new offer.
+        let pending = this.counters.s2c_write_pending.load(Ordering::Relaxed);
+        if !pending && !buffer.is_empty() {
             this.counters
                 .s2c_requested_bytes
                 .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         }
-        match Pin::new(&mut this.inner).poll_write(cx, buffer) {
-            Poll::Ready(Ok(written)) => {
-                this.counters
-                    .s2c_consecutive_pending_writes
-                    .store(0, Ordering::Relaxed);
-                if written < buffer.len() {
-                    this.counters
-                        .s2c_partial_writes
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Poll::Ready(Ok(written))
-            }
-            Poll::Ready(Err(error)) => {
-                this.counters
-                    .s2c_consecutive_pending_writes
-                    .store(0, Ordering::Relaxed);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => {
-                let _ = this.counters.s2c_consecutive_pending_writes.fetch_update(
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                    |current| Some(current.saturating_add(1)),
-                );
-                Poll::Pending
-            }
+        let result = Pin::new(&mut this.inner).poll_write(cx, buffer);
+        if result.is_pending() != pending {
+            this.counters
+                .s2c_write_pending
+                .store(result.is_pending(), Ordering::Relaxed);
         }
+        if let Poll::Ready(Ok(written)) = result
+            && written < buffer.len()
+        {
+            this.counters
+                .s2c_partial_writes
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

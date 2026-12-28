@@ -225,6 +225,9 @@ impl Stats {
     pub fn get_me_c2me_send_timeout_total(&self) -> u64 {
         self.me_c2me_send_timeout_total.load(Ordering::Relaxed)
     }
+    pub fn get_me_c2me_send_closed_total(&self) -> u64 {
+        self.me_c2me_send_closed_total.load(Ordering::Relaxed)
+    }
     pub fn get_me_d2c_batch_timeout_armed_total(&self) -> u64 {
         self.me_d2c_batch_timeout_armed_total
             .load(Ordering::Relaxed)

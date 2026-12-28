@@ -1,7 +1,7 @@
 use http_body_util::{BodyExt, Full};
 use hyper::StatusCode;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::ALLOW;
+use hyper::header::{ALLOW, CACHE_CONTROL, HeaderValue};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -23,6 +23,19 @@ pub(super) fn success_response<T: Serialize>(
         .header("content-type", "application/json; charset=utf-8")
         .body(Full::new(Bytes::from(body)))
         .unwrap()
+}
+
+/// Apply a stable policy to routes that can return credentials, even when links are empty.
+pub(super) fn sensitive_success_response<T: Serialize>(
+    status: StatusCode,
+    data: T,
+    revision: String,
+) -> hyper::Response<Full<Bytes>> {
+    let mut response = success_response(status, data, revision);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub(super) fn error_response(request_id: u64, failure: ApiFailure) -> hyper::Response<Full<Bytes>> {

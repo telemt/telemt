@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{ApiGrayAction, ProxyConfig};
 use crate::ip_tracker::UserIpTracker;
-use crate::maestro::control_plane::ProcessControlPlane;
+use crate::maestro::control_plane::{ProcessControlPlane, accept_with_backoff};
 use crate::maestro::generation::{RuntimeGeneration, RuntimeWatchState};
 use crate::maestro::reload::{ReloadAccepted, ReloadControl, ReloadRequest, ReloadSubmitError};
 use crate::proxy::route_mode::RouteRuntimeController;
@@ -118,12 +118,19 @@ pub(super) struct ApiRuntimeState {
 
 #[derive(Clone)]
 pub(super) struct ApiShared {
+    process: Arc<ApiProcess>,
     /// Generation pinned by this request, including cache reads and publication.
     pub(super) runtime_generation: u64,
     pub(super) stats: Arc<Stats>,
     pub(super) ip_tracker: Arc<UserIpTracker>,
     pub(super) me_pool: Arc<RwLock<Option<Arc<MePool>>>>,
     pub(super) upstream_manager: Arc<UpstreamManager>,
+    pub(super) route_runtime: Arc<RouteRuntimeController>,
+    pub(super) proxy_shared: Arc<ProxySharedState>,
+}
+
+/// Listener and keep-alive connections hold only process-wide state between requests.
+pub(super) struct ApiProcess {
     pub(super) config_path: PathBuf,
     pub(super) quota_state: Arc<QuotaStateOwner>,
     pub(super) detected_ips_rx: watch::Receiver<(Option<IpAddr>, Option<IpAddr>)>,
@@ -138,8 +145,6 @@ pub(super) struct ApiShared {
     pub(super) request_id: Arc<AtomicU64>,
     pub(super) runtime_state: Arc<ApiRuntimeState>,
     pub(super) startup_tracker: Arc<StartupTracker>,
-    pub(super) route_runtime: Arc<RouteRuntimeController>,
-    pub(super) proxy_shared: Arc<ProxySharedState>,
     pub(super) reload_control: ReloadControl,
     pub(super) active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     pub(super) web_trace: Arc<WebTraceStore>,
@@ -147,7 +152,15 @@ pub(super) struct ApiShared {
     pub(super) control_plane: ProcessControlPlane,
 }
 
-impl ApiShared {
+impl std::ops::Deref for ApiShared {
+    type Target = ApiProcess;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl ApiProcess {
     fn next_request_id(&self) -> u64 {
         self.request_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -156,34 +169,16 @@ impl ApiShared {
         *self.detected_ips_rx.borrow()
     }
 
-    fn for_runtime(&self, runtime: &RuntimeGeneration) -> Self {
-        Self {
+    fn for_runtime(self: &Arc<Self>, runtime: &RuntimeGeneration) -> ApiShared {
+        ApiShared {
+            process: self.clone(),
             runtime_generation: runtime.id,
             stats: runtime.stats.clone(),
             ip_tracker: runtime.ip_tracker.clone(),
             me_pool: runtime.me_pool_runtime.clone(),
             upstream_manager: runtime.upstream_manager.clone(),
-            config_path: self.config_path.clone(),
-            quota_state: self.quota_state.clone(),
-            detected_ips_rx: self.detected_ips_rx.clone(),
-            mutation_lock: self.mutation_lock.clone(),
-            config_preflight_slots: self.config_preflight_slots.clone(),
-            config_state_slots: self.config_state_slots.clone(),
-            minimal_cache: self.minimal_cache.clone(),
-            runtime_edge_connections_cache: self.runtime_edge_connections_cache.clone(),
-            runtime_edge_recompute_lock: self.runtime_edge_recompute_lock.clone(),
-            cache_generation: self.cache_generation.clone(),
-            runtime_events: self.runtime_events.clone(),
-            request_id: self.request_id.clone(),
-            runtime_state: self.runtime_state.clone(),
-            startup_tracker: self.startup_tracker.clone(),
             route_runtime: runtime.route_runtime.clone(),
             proxy_shared: runtime.proxy_shared.clone(),
-            reload_control: self.reload_control.clone(),
-            active_runtime: self.active_runtime.clone(),
-            web_trace: self.web_trace.clone(),
-            web_runtime_rx: self.web_runtime_rx.clone(),
-            control_plane: self.control_plane.clone(),
         }
     }
 
@@ -332,12 +327,6 @@ fn allowed_methods_for_path(path: &str) -> Option<&'static str> {
 /// Serves the API on a process-owned listener and task scope.
 pub(crate) async fn serve(
     listener: TcpListener,
-    stats: Arc<Stats>,
-    ip_tracker: Arc<UserIpTracker>,
-    me_pool: Arc<RwLock<Option<Arc<MePool>>>>,
-    route_runtime: Arc<RouteRuntimeController>,
-    proxy_shared: Arc<ProxySharedState>,
-    upstream_manager: Arc<UpstreamManager>,
     config_path: PathBuf,
     quota_state: Arc<QuotaStateOwner>,
     detected_ips_rx: watch::Receiver<(Option<IpAddr>, Option<IpAddr>)>,
@@ -359,17 +348,22 @@ pub(crate) async fn serve(
             return;
         }
     };
-    let initial_watch_state = loop {
-        if let Some(watch_state) = runtime_watch_rx.borrow().clone() {
-            break watch_state;
+    // Keep only bootstrap values here. The watchers follow subsequent generations.
+    let (admission_open, events_capacity) = loop {
+        let current = runtime_watch_rx.borrow().clone();
+        if let Some(current) = current {
+            let admission_open = *current.admission_rx.borrow();
+            let config = current.config_rx.borrow();
+            break (
+                admission_open,
+                config.server.api.runtime_edge_events_capacity,
+            );
         }
         if runtime_watch_rx.changed().await.is_err() {
             warn!("Runtime watch channel closed before API bootstrap");
             return;
         }
     };
-    let config_rx = initial_watch_state.config_rx.clone();
-    let admission_rx = initial_watch_state.admission_rx.clone();
     let listen = listener.local_addr().ok();
 
     info!(listen = ?listen, "API endpoint ready at /v1/* and /web-status");
@@ -378,15 +372,10 @@ pub(crate) async fn serve(
         process_started_at_epoch_secs,
         config_reload_count: AtomicU64::new(0),
         last_config_reload_epoch_secs: AtomicU64::new(0),
-        admission_open: AtomicBool::new(*admission_rx.borrow()),
+        admission_open: AtomicBool::new(admission_open),
     });
 
-    let shared = Arc::new(ApiShared {
-        runtime_generation: active_runtime.load().id,
-        stats,
-        ip_tracker,
-        me_pool,
-        upstream_manager,
+    let shared = Arc::new(ApiProcess {
         config_path,
         quota_state,
         detected_ips_rx,
@@ -397,14 +386,10 @@ pub(crate) async fn serve(
         runtime_edge_connections_cache: Arc::new(Mutex::new(None)),
         runtime_edge_recompute_lock: Arc::new(Mutex::new(())),
         cache_generation: Arc::new(AtomicU64::new(1)),
-        runtime_events: Arc::new(ApiEventStore::new(
-            config_rx.borrow().server.api.runtime_edge_events_capacity,
-        )),
+        runtime_events: Arc::new(ApiEventStore::new(events_capacity)),
         request_id: Arc::new(AtomicU64::new(1)),
         runtime_state: runtime_state.clone(),
         startup_tracker,
-        route_runtime,
-        proxy_shared,
         reload_control,
         active_runtime,
         web_trace,
@@ -422,13 +407,11 @@ pub(crate) async fn serve(
     let connection_permits = Arc::new(Semaphore::new(API_MAX_CONTROL_CONNECTIONS));
 
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(error) => {
-                warn!(error = %error, "API accept error");
-                continue;
-            }
-        };
+        let (stream, peer) = accept_with_backoff(
+            || listener.accept(),
+            |error| warn!(error = %error, "API accept error"),
+        )
+        .await;
 
         let connection_permit = match connection_permits.clone().try_acquire_owned() {
             Ok(permit) => permit,

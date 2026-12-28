@@ -66,6 +66,14 @@ new header explicitly.
 `revision` equals `data.desired_revision` and is `null` when the desired source
 cannot be captured. Its effective runtime identity remains available.
 
+Successful responses containing `UserInfo`, `UserInfo[]` or `CreateUserResponse`
+include `Cache-Control: no-store`. This covers `GET /v1/users`, its alias
+`GET /v1/stats/users`, single-user reads, creation, updates, enable, disable and
+secret rotation. The header applies even when the link arrays are empty.
+`general.links.show` controls startup output only. API links can still contain
+the user's secret. `GET /v1/config` also sends `no-store` because its editable
+upstream settings can include credentials.
+
 ### Error Envelope
 ```json
 {
@@ -416,8 +424,8 @@ require a new `schema_version`.
 | `expiration_rfc3339` | `string` | no | RFC3339 expiration timestamp. |
 | `data_quota_bytes` | `u64` | no | Per-user traffic quota. |
 | `quota_period` | `string` or `null` | no | `daily`, `weekly`, or `monthly`; requires a positive quota. Missing/null means no recurring reset. |
-| `rate_limit_up_bps` | `u64` | no | Per-user upload rate limit in bits per second. |
-| `rate_limit_down_bps` | `u64` | no | Per-user download rate limit in bits per second. |
+| `rate_limit_up_bps` | `u64` | no | Configured per-user [upload limit](../../Config_params/CONFIG_PARAMS.en.md#user_rate_limits) in bits per second. |
+| `rate_limit_down_bps` | `u64` | no | Configured per-user [download limit](../../Config_params/CONFIG_PARAMS.en.md#user_rate_limits) in bits per second. |
 | `max_unique_ips` | `usize` | no | Per-user unique source IP limit. |
 | `enabled` | `bool` | no | User enable flag. Missing means enabled. `false` persists a disabled override. |
 | `source_deny` | `string[]` or `null` | no | CIDR list; omission retains any orphan rule, null removes it. Generation reload required. |
@@ -454,7 +462,7 @@ The policy contains exactly five fields:
 - `user_max_unique_ips_mode`: `active_window`, `time_window`, or `combined`.
 - `user_max_unique_ips_window_secs`: positive recent-IP window in seconds.
 - `cidr_rate_limits`: a map of explicit IPv4/IPv6 CIDRs or `*4/N`, `*6/N`, `*/N` templates
-  to `{ "up_bps": ..., "down_bps": ... }`, in **bits per second**.
+  to `{ "up_bps": ..., "down_bps": ... }`, in **bits per second**. The API reports configured values. For user and subnet limits alike, a positive rate `r` allows [`max(1, floor(r / 400))` bytes per 20 ms](../../Config_params/CONFIG_PARAMS.en.md#user_rate_limits) in that direction. Each subnet shares one budget per direction.
 
 Omission preserves a field. Scalar `null` removes its authored setting and restores
 its type default. A non-null CIDR map merges entries: `null` removes that entry,
@@ -1456,7 +1464,7 @@ JA3 follows the Salesforce ClientHello field order. JA4 follows the FoxIO TLS-cl
 | `connections_bad_by_class` | `ClassCount[]` | Failed/invalid connections grouped by class. |
 | `handshake_failures_by_class` | `ClassCount[]` | Handshake failures grouped by class. |
 | `handshake_timeouts_total` | `u64` | Handshake timeouts. |
-| `accept_permit_timeout_total` | `u64` | Listener admission permit acquisition timeouts. |
+| `accept_permit_timeout_total` | `u64` | Expired connection permit waits. Closing pending sockets during generation handover leaves this counter unchanged. |
 | `configured_users` | `usize` | Configured user count. |
 | `telemetry_core_enabled` | `bool` | Core telemetry toggle. |
 | `telemetry_user_enabled` | `bool` | User telemetry toggle. |
@@ -2129,6 +2137,8 @@ Activation and retirement identities remain null until the owner reaches those
 steps. After a swap, the new generation is active while the old generation is
 identified during `draining`. The retiring epoch is sampled at replacement.
 `retirement` is null, `retiring`, `draining`, `retired`, or `cleanup_timeout`.
+The terminal values `retired` and `cleanup_timeout` describe Middle-End shutdown.
+Session and background task timeouts contribute to `warning_count` independently.
 The final record retains the retired identity; `rolled_back`/`failed` before
 activation do not claim a swap. Raw error/warning text is excluded. This reads
 the latest operation from the existing bounded 32-operation store without
@@ -2269,7 +2279,7 @@ Applies a sparse patch to the editable config sections. The merged config is ful
 | Query | Required | Description |
 | --- | --- | --- |
 | `reload=instant` | no | Activates a new generation and cancels sessions owned by the previous generation. |
-| `reload=drain` | no | Activates a new generation and lets old sessions finish until `timeout_secs`. |
+| `reload=drain` | no | Activates a new generation and lets old sessions finish until `timeout_secs` expires or process shutdown begins. |
 | `timeout_secs=1..3600` | for `reload=drain` | Bounded old-generation drain interval. Invalid with `reload=instant`. |
 | `failure_policy=keep_new\|rollback` | no | Defaults to `keep_new`. `rollback` applies only through the activation barrier, before old-generation teardown. |
 
@@ -2378,7 +2388,15 @@ The endpoint returns `202` with `ReloadAccepted`. A concurrent non-terminal relo
 
 Returns `ReloadStatus` with `state` equal to `accepted`, `preparing`, `activating`, `draining`, `succeeded`, `rolled_back`, or `failed`. Terminal statuses include `finished_at_epoch_secs`; failures include `error`. Successful activation may include `warnings` for old-generation cleanup failures and `deferred_process_fields` for process-owned settings.
 
-Runtime generation activation rebuilds statistics, upstream routing, replay and buffer state, TLS-front cache, IP tracking, admission/route state, and Middle-End orchestration. Per-user quota accounting is process-scoped and remains continuous across generations. A process-owned listener manager can prepare new endpoint sockets without calling `listen(2)`, stop removed acceptors before the runtime swap, and start new acceptors only after the swap. Inbound listener planning depends on normalized config and explicit IPv4/IPv6 policy, never transient outbound connectivity-probe results. Retained endpoints are not rebound, and unsupported same-address policy changes are overlaid with active values and reported as deferred. API, metrics, Unix listeners, PID ownership, and logging remain process-scoped. Maestro does not invoke systemd, containerd, or another process supervisor.
+If process shutdown interrupts a reload in `draining`, Maestro cancels the remaining old sessions and continues background and Middle-End cleanup. It records `succeeded` and uses the committed generation for the subsequent shutdown steps. Only an expired drain deadline triggers the drain timeout warning.
+
+After activation, the old generation's sessions and background tasks each have a five-second wait budget after cancellation. Each group that exceeds its deadline adds one entry to `warnings` identifying the generation and the affected group. A session shutdown warning can accompany a drain timeout warning if sessions remain after both deadlines. Late completion leaves the recorded warnings and the active generation unchanged.
+
+Middle-End shutdown has a separate five-second budget. After admission closes and producers stop, the pool reserves half the remaining time for writers and route cleanup. It skips close commands for full, closed or missing writers and still unregisters each visited route. Skips alone allow `retired`. If the route sweep exceeds its share or a task group misses the Middle-End deadline, retirement reports `cleanup_timeout` and the reload gains a warning.
+
+Runtime generation activation rebuilds statistics, upstream routing, buffer state, TLS-front cache, IP tracking, admission/route state, and Middle-End orchestration. Per-user quota accounting is process-scoped and remains continuous across generations. A process-owned listener manager can prepare new endpoint sockets without calling `listen(2)`, stop removed acceptors before the runtime swap, and start new acceptors only after the swap. Inbound listener planning depends on normalized config and explicit IPv4/IPv6 policy, never transient outbound connectivity-probe results. Retained endpoints are not rebound, and unsupported same-address policy changes are overlaid with active values and reported as deferred. API, metrics, Unix listeners, PID ownership, and logging remain process-scoped. Maestro does not invoke systemd, containerd, or another process supervisor.
+
+Both `instant` and `drain` preserve the MTProto and TLS replay windows when the active and candidate configurations have the same usernames, corresponding secrets, `access.replay_check_len`, `access.replay_window_secs` and `access.ignore_time_skew`. The two generations share one bounded checker. Entries keep their original timestamps and remain subject to capacity eviction. Pending TLS claims block duplicates until committed or released. A change to any of these inputs starts the new generation with an empty checker.
 
 Reload preparation requires every configured TLS-front domain to have a non-default cached profile and requires a ready Middle-End pool when direct fallback is disabled. A candidate that does not satisfy either readiness condition fails without replacing the active generation.
 

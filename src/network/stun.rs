@@ -163,7 +163,17 @@ async fn stun_probe_family_udp(
             .await
             .map_err(|e| ProxyError::Proxy(format!("STUN send failed: {e}")))?;
 
-        let recv_res = timeout(Duration::from_secs(3), socket.recv(&mut buf)).await;
+        // A newly bound socket can reuse a previous probe's UDP port. Ignore
+        // late transactions within this attempt's original receive deadline.
+        let recv_res = timeout(Duration::from_secs(3), async {
+            loop {
+                let n = socket.recv(&mut buf).await?;
+                if n < 20 || buf[8..20] == req[8..20] {
+                    return Ok::<_, std::io::Error>(n);
+                }
+            }
+        })
+        .await;
         let n = match recv_res {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(ProxyError::Proxy(format!("STUN recv failed: {e}"))),
@@ -260,6 +270,9 @@ async fn stun_probe_family_tcp(
         .await
         .map_err(|_| ProxyError::Proxy("STUN TCP header timeout".to_string()))?
         .map_err(|e| ProxyError::Proxy(format!("STUN TCP header read failed: {e}")))?;
+    if header[8..20] != req[8..20] {
+        return Ok(None);
+    }
     let body_len = u16::from_be_bytes([header[2], header[3]]) as usize;
     if body_len > 236 {
         return Ok(None);
@@ -420,9 +433,7 @@ async fn resolve_stun_addr(
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_reflected_addr_reads_mapped_ipv4() {
-        let txid = [0u8; 12];
+    fn mapped_ipv4_response() -> [u8; 32] {
         let mut response = [0u8; 32];
         response[0..2].copy_from_slice(&0x0101u16.to_be_bytes());
         response[2..4].copy_from_slice(&12u16.to_be_bytes());
@@ -432,6 +443,41 @@ mod tests {
         response[25] = 0x01;
         response[26..28].copy_from_slice(&443u16.to_be_bytes());
         response[28..32].copy_from_slice(&[203, 0, 113, 9]);
+        response
+    }
+
+    #[tokio::test]
+    async fn stale_udp_reply_does_not_restart_the_receive_deadline() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = server.local_addr().unwrap().to_string();
+        let probe = tokio::spawn(async move {
+            stun_probe_family_udp(&endpoint, IpFamily::V4, None, 1, None).await
+        });
+        let mut request = [0; 20];
+        let (_, peer) = timeout(Duration::from_secs(2), server.recv_from(&mut request))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let mut stale = mapped_ipv4_response();
+        stale[8..20].copy_from_slice(&request[8..20]);
+        stale[19] ^= 1;
+        server.send_to(&stale, peer).await.unwrap();
+        sleep(Duration::from_millis(250)).await;
+        assert!(!probe.is_finished());
+        let result = timeout(Duration::from_millis(1250), probe).await.unwrap();
+        assert!(result.unwrap().unwrap().is_none());
+        assert_eq!(
+            server.try_recv_from(&mut request).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn parse_reflected_addr_reads_mapped_ipv4() {
+        let txid = [0u8; 12];
+        let response = mapped_ipv4_response();
 
         let reflected = parse_reflected_addr(&response, &txid).unwrap();
         assert_eq!(

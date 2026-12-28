@@ -36,6 +36,23 @@ pub(super) async fn run_telemt_core(
     strict_runtime_paths: bool,
     drop_after_bind: impl FnOnce(),
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let startup = bootstrap::bootstrap(privilege_drop_requested, strict_runtime_paths).await?;
+    run_bootstrapped(
+        startup,
+        privilege_drop_requested,
+        drop_after_bind,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_bootstrapped(
+    startup: bootstrap::BootstrapState,
+    privilege_drop_requested: bool,
+    drop_after_bind: impl FnOnce(),
+    #[cfg(test)] reload_probe: Option<tests::ReloadProbe>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let bootstrap::BootstrapState {
         process_started_at,
         process_started_at_epoch_secs,
@@ -46,7 +63,7 @@ pub(super) async fn run_telemt_core(
         effective_log_level,
         runtime_log_filter,
         logging_guard: _logging_guard,
-    } = bootstrap::bootstrap(privilege_drop_requested, strict_runtime_paths).await?;
+    } = startup;
 
     if privilege_drop_requested && config.server.conntrack_control.inline_conntrack_control {
         warn!("Inline conntrack control is disabled when process privileges are dropped");
@@ -84,7 +101,7 @@ pub(super) async fn run_telemt_core(
         )
         .with_dns_overrides(&config.network.dns_overrides)?,
     );
-    let ip_tracker = Arc::new(UserIpTracker::new());
+    let ip_tracker = Arc::new(UserIpTracker::with_quota_store(&quota_store));
     let _ = ip_tracker
         .apply_policy_from_source(
             1,
@@ -215,12 +232,6 @@ pub(super) async fn run_telemt_core(
                     return Err(error.into());
                 }
             };
-            let stats_api = stats.clone();
-            let ip_tracker_api = ip_tracker.clone();
-            let me_pool_api = api_me_pool.clone();
-            let upstream_manager_api = upstream_manager.clone();
-            let route_runtime_api = route_runtime.clone();
-            let proxy_shared_api = shared_state.clone();
             let config_path_api = config_path.clone();
             let quota_state_api = quota_state.clone();
             let startup_tracker_api = startup_tracker.clone();
@@ -235,12 +246,6 @@ pub(super) async fn run_telemt_core(
             let api_task = async move {
                 api::serve(
                     api_listener,
-                    stats_api,
-                    ip_tracker_api,
-                    me_pool_api,
-                    route_runtime_api,
-                    proxy_shared_api,
-                    upstream_manager_api,
                     config_path_api,
                     quota_state_api,
                     detected_ips_rx_api,
@@ -357,10 +362,10 @@ pub(super) async fn run_telemt_core(
 
     let runtime_generation = generation::RuntimeGeneration::new(
         1,
-        runtime.config_rx.clone(),
+        runtime.config_rx,
         admission_rx,
-        stats.clone(),
-        upstream_manager.clone(),
+        stats,
+        upstream_manager,
         runtime.replay_checker,
         runtime.buffer_pool,
         runtime.rng,
@@ -401,7 +406,11 @@ pub(super) async fn run_telemt_core(
         .map_err(std::io::Error::other)?;
         if let Some(authority) = &authority
             && !authority
-                .publish_initial(1, runtime.config.clone(), stats.clone())
+                .publish_initial(
+                    1,
+                    runtime.config.clone(),
+                    active_runtime.load_full().stats.clone(),
+                )
                 .await
         {
             warn!(
@@ -433,6 +442,17 @@ pub(super) async fn run_telemt_core(
         return Err(error.into());
     }
 
+    runtime_tasks::warn_on_c2me_capacity_floor(1, &runtime.config);
+    // The watch channel owns the published config. Release its startup source
+    // before waiting for shutdown, including when the API is disabled.
+    drop(runtime.config);
+    let limiter = Arc::clone(&active_runtime.load().proxy_shared.traffic_limiter);
+    process_control_plane
+        .spawn(limiter.run_cidr_cleanup())
+        .map_err(|_| {
+            std::io::Error::other("process control-plane closed during limiter startup")
+        })?;
+
     runtime_watch_tx.send_replace(Some(active_runtime.load_full().watch_state()));
     active_runtime_tx.send_replace(Some(active_runtime.clone()));
     runtime_tasks::mark_runtime_ready(&startup_tracker).await;
@@ -443,6 +463,8 @@ pub(super) async fn run_telemt_core(
         web_trace.clone(),
         web_runtime_control,
     );
+    #[cfg(test)]
+    let test_control = reload_control.clone();
     let reload_supervisor = reload_supervisor::ReloadSupervisor::spawn(
         active_runtime.clone(),
         reload_control,
@@ -457,6 +479,19 @@ pub(super) async fn run_telemt_core(
         web_trace,
         conntrack_firewall.clone(),
     );
+
+    #[cfg(test)]
+    if let Some(probe) = reload_probe {
+        probe
+            .run(
+                active_runtime,
+                test_control,
+                reload_supervisor,
+                process_control_plane,
+            )
+            .await;
+        return Ok(());
+    }
 
     shutdown::spawn_signal_handlers(
         active_runtime.clone(),
@@ -475,3 +510,6 @@ pub(super) async fn run_telemt_core(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

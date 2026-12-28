@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 
-use crate::api::{ApiRuntimeState, ApiShared, events::ApiEventStore, handler};
+use crate::api::{ApiProcess, ApiRuntimeState, ApiShared, events::ApiEventStore, handler};
 use crate::config::{ApiGrayAction, ProxyConfig};
 use crate::maestro::{
     control_plane::ProcessControlPlane, generation::test_runtime_generation, reload::ReloadControl,
@@ -37,12 +37,7 @@ impl Fixture {
             "127.0.0.1/32".parse().unwrap()
         }];
         let runtime = test_runtime_generation(1, config.clone());
-        let shared = ApiShared {
-            runtime_generation: runtime.id,
-            stats: runtime.stats.clone(),
-            ip_tracker: runtime.ip_tracker.clone(),
-            me_pool: runtime.me_pool_runtime.clone(),
-            upstream_manager: runtime.upstream_manager.clone(),
+        let process = Arc::new(ApiProcess {
             config_path,
             quota_state: QuotaStateOwner::new(
                 directory.path().join("quota.json"),
@@ -65,18 +60,22 @@ impl Fixture {
                 admission_open: AtomicBool::new(true),
             }),
             startup_tracker: Arc::new(crate::startup::StartupTracker::new(0)),
-            route_runtime: runtime.route_runtime.clone(),
-            proxy_shared: runtime.proxy_shared.clone(),
             reload_control: ReloadControl::channel(1).0,
-            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime)),
+            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime.clone())),
             web_trace: crate::web::trace::WebTraceStore::new(config.web.debug, &config.web.limits),
             web_runtime_rx: crate::web::control::WebRuntimeControl::new().subscribe(),
             control_plane: ProcessControlPlane::new(),
-        };
+        });
+        let shared = process.for_runtime(&runtime);
         Self {
             _directory: directory,
             shared: Arc::new(shared),
         }
+    }
+
+    pub(in crate::api) fn process_mut(&mut self) -> &mut ApiProcess {
+        let shared = Arc::get_mut(&mut self.shared).unwrap();
+        Arc::get_mut(&mut shared.process).unwrap()
     }
 
     pub(in crate::api) async fn request(
@@ -96,9 +95,27 @@ impl Fixture {
         body: Option<&Value>,
         headers: &[(&str, &str)],
     ) -> (u16, String, Value) {
+        let (status, headers, body) = self
+            .request_with_headers(method, path, authorized, body, headers)
+            .await;
+        let allow = headers
+            .get("allow")
+            .map(|value| value.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        (status, allow, body)
+    }
+
+    pub(in crate::api) async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        authorized: bool,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> (u16, hyper::HeaderMap, Value) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let shared = self.shared.clone();
+        let shared = self.shared.process.clone();
         let server = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             http1::Builder::new()
@@ -128,19 +145,15 @@ impl Fixture {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = request.send().await.unwrap();
+        let mut response = request.send().await.unwrap();
         let status = response.status().as_u16();
-        let allow = response
-            .headers()
-            .get("allow")
-            .map(|value| value.to_str().unwrap().to_owned())
-            .unwrap_or_default();
+        let headers = std::mem::take(response.headers_mut());
         let body = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
-        (status, allow, body)
+        (status, headers, body)
     }
 }
 
@@ -187,6 +200,52 @@ async fn discovery_http_preserves_whitelist_gate() {
         let (status, _, body) = fixture.request("GET", path, true).await;
         assert_eq!(status, 403);
         assert_eq!(body["error"]["code"], "forbidden");
+    }
+}
+
+#[tokio::test]
+async fn api_peer_identity_ignores_forwarding_headers_and_preserves_auth() {
+    use crate::peer_identity::{TRUST, exchange, listeners, pair};
+
+    let fixture = Fixture::new(false);
+    let base = fixture.shared.active_runtime.load().config();
+    for (listener, ip) in listeners().await {
+        for &(cidrs, allowed) in TRUST {
+            let mut config = (*base).clone();
+            config.server.api.whitelist = cidrs.iter().map(|cidr| cidr.parse().unwrap()).collect();
+            fixture
+                .shared
+                .active_runtime
+                .store(test_runtime_generation(1, config));
+            let admitted = cidrs.is_empty() || allowed == Some(ip);
+            for (auth, extra, status) in [
+                ("Authorization: Bearer discovery-test\r\n", "", 200),
+                (
+                    "Authorization: Bearer discovery-test\r\n",
+                    "X-Forwarded-For: 192.0.2.11\r\n",
+                    200,
+                ),
+                ("", "", 401),
+            ] {
+                let (server, peer, client) = pair(&listener, ip).await;
+                let request = format!(
+                    "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                     X-Forwarded-For: 192.0.2.10\r\nForwarded: for=192.0.2.10\r\n{extra}{auth}\r\n"
+                );
+                let service = service_fn(|request| {
+                    handler::handle(request, peer, fixture.shared.process.clone())
+                });
+                let connection = http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(server), service);
+                let (result, response) = tokio::join!(connection, exchange(client, &request));
+                result.unwrap();
+                let expected = if admitted { status } else { 403 };
+                assert!(
+                    response.starts_with(format!("HTTP/1.1 {expected} ").as_bytes()),
+                    "peer={ip} whitelist={cidrs:?} expected={expected}"
+                );
+            }
+        }
     }
 }
 

@@ -107,6 +107,7 @@ impl FlowFairnessState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdmissionDecision {
     Admit,
+    RejectFrameTooLarge,
     RejectWorkerCap,
     RejectFlowCap,
     RejectBucketCap,
@@ -138,5 +139,6 @@ pub(crate) enum DispatchFeedback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchAction {
     Continue,
+    ShedFrame,
     CloseFlow,
 }

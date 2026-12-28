@@ -100,6 +100,21 @@ impl MePool {
             )));
         };
 
+        // Keep real reservation and serialized publication on both sides of the test transport.
+        #[cfg(test)]
+        if self.floor_test_reader_gate.is_some() {
+            return Ok(super::floor_measurement::prepare(
+                self,
+                addr,
+                generation,
+                contour,
+                writer_dc,
+                intent,
+                writer_open_reservation,
+            )
+            .await);
+        }
+
         let secret_len = self.proxy_secret.read().await.secret.len();
         if secret_len < 32 {
             return Err(ProxyError::Proxy(

@@ -43,8 +43,16 @@ pub(in crate::transport::middle_proxy) enum WriterOpenIntent {
     Normal,
     /// Required active coverage allowed to exceed an undersized configured cap temporarily.
     Coverage,
+    /// Coverage for an unexpected loss retains the original producer's authority.
+    Refill(RefillTargetKey),
     /// Replacement-before-drain capacity owned by an existing victim reservation.
     Replacement,
+}
+
+impl WriterOpenIntent {
+    pub(in crate::transport::middle_proxy) fn is_coverage(self) -> bool {
+        matches!(self, Self::Coverage | Self::Refill(_))
+    }
 }
 
 /// RAII ownership of one bounded in-flight writer open.
@@ -129,7 +137,7 @@ impl MePool {
         if live < configured_cap {
             return true;
         }
-        if intent != WriterOpenIntent::Coverage {
+        if !intent.is_coverage() {
             return false;
         }
 
@@ -247,7 +255,7 @@ impl MePool {
                 WriterContour::Warm => self.adaptive_floor_warm_cap_configured_total(),
                 WriterContour::Draining => usize::MAX,
             };
-            if intent == WriterOpenIntent::Coverage
+            if intent.is_coverage()
                 && matches!(contour, WriterContour::Active | WriterContour::Warm)
             {
                 limit = limit

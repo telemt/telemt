@@ -138,7 +138,7 @@ mod tests {
         let drain_generation = Arc::clone(&generation);
         let drain = tokio::spawn(async move {
             drain_generation
-                .drain_sessions(Duration::from_secs(60))
+                .drain_sessions(Duration::from_secs(60), &CancellationToken::new())
                 .await
         });
         while generation.session_admission.state.load(Ordering::Acquire) & SESSION_ADMISSION_CLOSED
@@ -154,5 +154,36 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), dropped.notified())
             .await
             .expect("aborted graceful drain must cancel existing sessions");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_neither_skips_nor_restarts_session_stop() {
+        let timeout = Duration::from_secs(30);
+        for shutdown_first in [true, false] {
+            let generation = test_runtime_generation(1, ProxyConfig::default());
+            // Keep the tracker nonempty even after the session cancellation signal.
+            let _held = generation.sessions.token();
+            let shutdown = CancellationToken::new();
+            let (grace, expected) = if shutdown_first {
+                shutdown.cancel();
+                (Duration::ZERO, SessionDrainOutcome::Shutdown)
+            } else {
+                (timeout, SessionDrainOutcome::TimedOut)
+            };
+            let mut drain = std::pin::pin!(generation.drain_sessions(timeout, &shutdown));
+            let before_stop_deadline = grace + SESSION_STOP_TIMEOUT - Duration::from_secs(1);
+            assert!(
+                tokio::time::timeout(before_stop_deadline, &mut drain)
+                    .await
+                    .is_err()
+            );
+            assert!(generation.session_cancel.is_cancelled());
+            shutdown.cancel();
+            let result = tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .expect("shutdown restarted the session stop deadline");
+            assert_eq!(result.outcome, expected);
+            assert!(!result.sessions_stopped);
+        }
     }
 }

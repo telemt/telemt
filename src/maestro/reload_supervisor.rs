@@ -8,12 +8,13 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::config::ProxyConfig;
 use crate::conntrack_control::FirewallAuthority;
 use crate::stats::QuotaStore;
 use crate::tls_front::cache::TlsFullCertBudget;
 use crate::web::trace::WebTraceStore;
 
-use super::generation::{RuntimeGeneration, RuntimeWatchState};
+use super::generation::{RuntimeGeneration, RuntimeWatchState, SessionDrainOutcome};
 use super::listeners::{ListenerManager, PreparedListenerTransition};
 use super::reload::{
     ReloadCommand, ReloadCommandReceiver, ReloadControl, ReloadFailurePolicy, ReloadMode,
@@ -22,10 +23,13 @@ use super::reload::{
 use super::runtime_build::{PreparedRuntime, prepare_runtime, resolve_reload_config};
 use super::runtime_tasks::RuntimeLogFilter;
 
+const MIDDLE_END_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) struct ReloadSupervisor {
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     control: ReloadControl,
     commands: ReloadCommandReceiver,
+    shutdown: CancellationToken,
     config_path: PathBuf,
     quota_store: Arc<QuotaStore>,
     tls_full_cert_budget: Arc<TlsFullCertBudget>,
@@ -46,7 +50,7 @@ pub(crate) struct ReloadSupervisorHandle {
 }
 
 impl ReloadSupervisorHandle {
-    /// Stops new submissions and waits for the accepted reload to finish.
+    /// Stops submissions and shortens the old session drain while awaiting retirement.
     pub(crate) async fn quiesce(self) -> Arc<Mutex<ListenerManager>> {
         self.control.begin_shutdown().await;
         self.shutdown.cancel();
@@ -83,14 +87,10 @@ fn revision_gate_action(
     }
 }
 
-async fn stop_background_and_middle_end(generation: &RuntimeGeneration) -> bool {
-    generation.stop_background_tasks().await;
-    !generation.stop_middle_end(Duration::from_secs(5)).await
-}
-
 async fn cleanup_candidate(generation: &RuntimeGeneration) -> bool {
     generation.stop_sessions().await;
-    stop_background_and_middle_end(generation).await
+    generation.stop_background_tasks().await;
+    !generation.stop_middle_end(MIDDLE_END_STOP_TIMEOUT).await
 }
 
 impl ReloadSupervisor {
@@ -111,10 +111,12 @@ impl ReloadSupervisor {
         conntrack_firewall: Option<FirewallAuthority>,
     ) -> ReloadSupervisorHandle {
         let listener_manager = Arc::new(Mutex::new(listener_manager));
+        let shutdown = CancellationToken::new();
         let supervisor = Self {
             active_runtime,
             control,
             commands,
+            shutdown: shutdown.clone(),
             config_path,
             quota_store,
             tls_full_cert_budget,
@@ -126,8 +128,7 @@ impl ReloadSupervisor {
             conntrack_firewall,
         };
         let control = supervisor.control.clone();
-        let shutdown = CancellationToken::new();
-        let join = tokio::spawn(supervisor.run(shutdown.clone()));
+        let join = tokio::spawn(supervisor.run());
         ReloadSupervisorHandle {
             control,
             shutdown,
@@ -136,14 +137,15 @@ impl ReloadSupervisor {
         }
     }
 
-    async fn run(mut self, shutdown: CancellationToken) {
+    async fn run(mut self) {
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => {
-                    if self.control.in_progress().await.is_some()
-                        && let Some(command) = self.commands.recv().await
-                    {
+                _ = self.shutdown.cancelled() => {
+                    // Closing makes recv finish even with live senders if a config
+                    // write fails and releases its permit without sending a command.
+                    self.commands.close();
+                    while let Some(command) = self.commands.recv().await {
                         self.reload(command).await;
                     }
                     break;
@@ -165,13 +167,17 @@ impl ReloadSupervisor {
         let old_runtime = self.active_runtime.load_full();
         self.control
             .record_source_generation(command.reload_id, old_runtime.id);
-        let resolved = match resolve_reload_config(&old_runtime.config(), &command.config) {
+        let current = old_runtime.config();
+        let resolved = match resolve_reload_config(&current, &command.config) {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.control.fail(command.reload_id, error).await;
                 return;
             }
         };
+        let replay_checker = compatible_replay_policy(&current, &resolved.effective)
+            .then(|| old_runtime.replay_checker.clone());
+        drop(current);
         self.control
             .set_deferred_fields(command.reload_id, resolved.deferred_process_fields.clone())
             .await;
@@ -189,6 +195,7 @@ impl ReloadSupervisor {
             old_runtime.proxy_shared.traffic_limiter.clone(),
             old_runtime.proxy_shared.direct_buffer_budget.clone(),
             old_runtime.max_connections.clone(),
+            replay_checker,
         )
         .await
         {
@@ -388,6 +395,7 @@ impl ReloadSupervisor {
         self.detected_ips_tx.send_replace(detected_ips);
         self.runtime_log_filter
             .apply_reload(&new_runtime.config().general.log_level);
+        super::runtime_tasks::warn_on_c2me_capacity_floor(new_runtime.id, &config);
         self.runtime_watch_tx
             .send_replace(Some(new_runtime.watch_state()));
         if !conntrack_firewall_published {
@@ -405,10 +413,8 @@ impl ReloadSupervisor {
             "Runtime generation activated"
         );
 
-        match command.request.mode {
-            ReloadMode::Instant => {
-                replaced.stop_sessions().await;
-            }
+        let sessions_stopped = match command.request.mode {
+            ReloadMode::Instant => replaced.stop_sessions().await,
             ReloadMode::Drain => {
                 self.control
                     .mark_phase(command.reload_id, ReloadPhase::Draining)
@@ -419,7 +425,8 @@ impl ReloadSupervisor {
                         .timeout_secs
                         .expect("validated drain request must carry timeout_secs"),
                 );
-                if !replaced.drain_sessions(timeout).await {
+                let drain = replaced.drain_sessions(timeout, &self.shutdown).await;
+                if drain.outcome == SessionDrainOutcome::TimedOut {
                     let warning = format!(
                         "generation {} exceeded drain timeout; remaining sessions were cancelled",
                         replaced.id
@@ -427,17 +434,24 @@ impl ReloadSupervisor {
                     warn!(reload_id = command.reload_id, warning = %warning);
                     self.control.add_warning(command.reload_id, warning).await;
                 }
+                drain.sessions_stopped
             }
-        }
+        };
 
-        let retirement_timed_out = stop_background_and_middle_end(&replaced).await;
+        let background_stopped = replaced.stop_background_tasks().await;
+        let me_stopped = replaced.stop_middle_end(MIDDLE_END_STOP_TIMEOUT).await;
+        // The retirement field reports only the Middle-End lifecycle result.
         self.control
-            .record_retirement(command.reload_id, retirement_timed_out);
-        if retirement_timed_out {
-            let warning = format!(
-                "generation {} Middle-End lifecycle shutdown timed out",
-                replaced.id
-            );
+            .record_retirement(command.reload_id, !me_stopped);
+        for (stopped, scope) in [
+            (sessions_stopped, "session"),
+            (background_stopped, "background task"),
+            (me_stopped, "Middle-End lifecycle"),
+        ] {
+            if stopped {
+                continue;
+            }
+            let warning = format!("generation {} {scope} shutdown timed out", replaced.id);
             warn!(reload_id = command.reload_id, warning = %warning);
             self.control.add_warning(command.reload_id, warning).await;
         }
@@ -445,6 +459,22 @@ impl ReloadSupervisor {
             .succeed(command.reload_id, new_runtime.id)
             .await;
     }
+}
+
+fn compatible_replay_policy(current: &ProxyConfig, candidate: &ProxyConfig) -> bool {
+    let old = &current.access;
+    let new = &candidate.access;
+    // Replay keys are shared by all users and carry no credential identity.
+    // A partial credential match cannot safely transfer a subset of the cache.
+    old.replay_check_len == new.replay_check_len
+        && old.replay_window_secs == new.replay_window_secs
+        && old.ignore_time_skew == new.ignore_time_skew
+        && old.users.len() == new.users.len()
+        && old.users.keys().all(|user| {
+            current
+                .runtime_user_credential_id(user)
+                .is_some_and(|id| candidate.runtime_user_credential_id(user) == Some(id))
+        })
 }
 
 #[cfg(test)]

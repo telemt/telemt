@@ -396,6 +396,8 @@ impl MePool {
             pool_size: 2,
             default_dc: AtomicI32::new(default_dc.unwrap_or(2)),
             next_writer_id: AtomicU64::new(1),
+            #[cfg(test)]
+            floor_test_reader_gate: None,
             writer_connect_active_reserved: Arc::new(AtomicUsize::new(0)),
             writer_connect_warm_reserved: Arc::new(AtomicUsize::new(0)),
             writer_replacement_open_reserved: Arc::new(AtomicUsize::new(0)),

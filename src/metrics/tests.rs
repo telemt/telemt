@@ -69,6 +69,7 @@ async fn test_render_metrics_format() {
     stats.increment_me_rpc_proxy_req_signal_response_total();
     stats.increment_me_rpc_proxy_req_signal_close_sent_total();
     stats.increment_me_idle_close_by_peer_total();
+    stats.increment_me_c2me_send_closed_total();
     stats.increment_relay_idle_soft_mark_total();
     stats.increment_relay_idle_hard_close_total();
     stats.increment_relay_pressure_evict_total();
@@ -148,6 +149,8 @@ async fn test_render_metrics_format() {
     assert!(output.contains("telemt_me_rpc_proxy_req_signal_response_total 1"));
     assert!(output.contains("telemt_me_rpc_proxy_req_signal_close_sent_total 1"));
     assert!(output.contains("telemt_me_idle_close_by_peer_total 1"));
+    assert!(output.contains("telemt_me_c2me_enqueue_events_total{event=\"closed\"} 1"));
+    assert!(output.contains("telemt_me_c2me_enqueue_events_total{event=\"timeout\"} 0"));
     assert!(output.contains("telemt_relay_idle_soft_mark_total 1"));
     assert!(output.contains("telemt_relay_idle_hard_close_total 1"));
     assert!(output.contains("telemt_relay_pressure_evict_total 1"));
@@ -487,6 +490,7 @@ async fn test_endpoint_integration() {
     config.general.beobachten = true;
     config.general.beobachten_minutes = 10;
     let runtime = crate::maestro::generation::test_runtime_generation(1, config);
+    let peer = SocketAddr::from(([127, 0, 0, 1], 12345));
     let web_publication = test_web_publication();
     let tls_full_cert_budget = TlsFullCertBudget::new();
     runtime.stats.increment_connects_all();
@@ -494,7 +498,7 @@ async fn test_endpoint_integration() {
     runtime.stats.increment_connects_all();
 
     let req = Request::builder().uri("/metrics").body(()).unwrap();
-    let resp = handle(req, &runtime, &web_publication, &tls_full_cert_budget)
+    let resp = handle(req, peer, &runtime, &web_publication, &tls_full_cert_budget)
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -519,9 +523,15 @@ async fn test_endpoint_integration() {
         Duration::from_secs(600),
     );
     let req_beob = Request::builder().uri("/beobachten").body(()).unwrap();
-    let resp_beob = handle(req_beob, &runtime, &web_publication, &tls_full_cert_budget)
-        .await
-        .unwrap();
+    let resp_beob = handle(
+        req_beob,
+        peer,
+        &runtime,
+        &web_publication,
+        &tls_full_cert_budget,
+    )
+    .await
+    .unwrap();
     assert_eq!(resp_beob.status(), StatusCode::OK);
     let body_beob = resp_beob.into_body().collect().await.unwrap().to_bytes();
     let beob_text = std::str::from_utf8(body_beob.as_ref()).unwrap();
@@ -529,8 +539,14 @@ async fn test_endpoint_integration() {
     assert!(beob_text.contains("203.0.113.10-1"));
 
     let req404 = Request::builder().uri("/other").body(()).unwrap();
-    let resp404 = handle(req404, &runtime, &web_publication, &tls_full_cert_budget)
-        .await
-        .unwrap();
+    let resp404 = handle(
+        req404,
+        peer,
+        &runtime,
+        &web_publication,
+        &tls_full_cert_budget,
+    )
+    .await
+    .unwrap();
     assert_eq!(resp404.status(), StatusCode::NOT_FOUND);
 }

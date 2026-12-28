@@ -1,5 +1,5 @@
 use super::*;
-use crate::api::{ApiRuntimeState, events::ApiEventStore};
+use crate::api::{ApiProcess, ApiRuntimeState, events::ApiEventStore};
 use crate::config::UserQuotaPeriod;
 use crate::maestro::{
     control_plane::ProcessControlPlane, generation::test_runtime_generation, reload::ReloadControl,
@@ -48,12 +48,7 @@ impl Fixture {
         mutable.stats = stats.clone();
         mutable.proxy_shared = proxy_shared.clone();
         mutable.config_rx = config_rx;
-        let shared = ApiShared {
-            runtime_generation: runtime.id,
-            stats,
-            ip_tracker: runtime.ip_tracker.clone(),
-            me_pool: runtime.me_pool_runtime.clone(),
-            upstream_manager: runtime.upstream_manager.clone(),
+        let process = Arc::new(ApiProcess {
             config_path,
             quota_state: QuotaStateOwner::new(dir.path().join("quota.json"), store.clone()),
             detected_ips_rx: watch::channel((None, None)).1,
@@ -73,17 +68,16 @@ impl Fixture {
                 admission_open: AtomicBool::new(true),
             }),
             startup_tracker: Arc::new(crate::startup::StartupTracker::new(0)),
-            route_runtime: runtime.route_runtime.clone(),
-            proxy_shared,
             reload_control: ReloadControl::channel(1).0,
-            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime)),
+            active_runtime: Arc::new(arc_swap::ArcSwap::from(runtime.clone())),
             web_trace: crate::web::trace::WebTraceStore::new(
                 cfg.web.debug.clone(),
                 &cfg.web.limits,
             ),
             web_runtime_rx: crate::web::control::WebRuntimeControl::new().subscribe(),
             control_plane: ProcessControlPlane::new(),
-        };
+        });
+        let shared = process.for_runtime(&runtime);
         Self {
             _dir: dir,
             shared,

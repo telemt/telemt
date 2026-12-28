@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::task::{Wake, Waker};
 
 // Copy-loop error, backpressure, and wakeup invariants share these transport fixtures.
+mod demand;
 mod flow;
 
 struct BurstReader {

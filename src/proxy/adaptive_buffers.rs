@@ -110,7 +110,7 @@ pub struct TierTransition {
 pub struct RelaySignalSample {
     /// Client-to-DC bytes copied during the period.
     pub c2s_bytes: u64,
-    /// Bytes offered to DC-to-client writes during the period.
+    /// Bytes offered to DC-to-client writes, including short-write tails once per offer.
     pub s2c_requested_bytes: u64,
     /// Bytes accepted by DC-to-client writes during the period.
     pub s2c_written_bytes: u64,
@@ -118,7 +118,7 @@ pub struct RelaySignalSample {
     pub s2c_write_ops: u64,
     /// Partial DC-to-client write operations during the period.
     pub s2c_partial_writes: u64,
-    /// Consecutive pending DC-to-client writes at sample time.
+    /// Consecutive observations of the same pending DC-to-client write.
     pub s2c_consecutive_pending_writes: u32,
 }
 

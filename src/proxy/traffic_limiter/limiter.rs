@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::config::CidrRateLimitKey;
 
 use super::*;
@@ -166,7 +168,7 @@ impl TrafficLimiter {
         }));
 
         drop(policy_update);
-        self.maybe_cleanup();
+        self.maybe_cleanup_users();
         true
     }
 
@@ -396,7 +398,7 @@ impl TrafficLimiter {
         }
     }
 
-    pub(super) fn maybe_cleanup(&self) {
+    fn maybe_cleanup_users(&self) {
         let now_epoch_secs = now_epoch_secs();
         let last = self.last_cleanup_epoch_secs.load(Ordering::Relaxed);
         if now_epoch_secs.saturating_sub(last) < CLEANUP_INTERVAL_SECS {
@@ -415,10 +417,31 @@ impl TrafficLimiter {
             bucket.active_leases.load(Ordering::Relaxed) > 0
                 || policy.user_limits.contains_key(user)
         });
-        self.cidr_buckets.retain(|cidr_key, bucket| {
-            bucket.cleanup_idle_users();
-            bucket.active_leases.load(Ordering::Relaxed) > 0
-                || policy.cidr_rule_keys.contains(cidr_key)
+    }
+
+    /// Sweeps one registry shard per tick across all runtime generations.
+    pub(crate) async fn run_cidr_cleanup(self: Arc<Self>) {
+        let shards = self.cidr_buckets.shards.len();
+        let mut ticks =
+            tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS) / shards as u32);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        for index in (0..shards).cycle() {
+            ticks.tick().await;
+            self.cleanup_cidr_shard(index, current_epoch());
+        }
+    }
+
+    pub(super) fn cleanup_cidr_shard(&self, index: usize, epoch: u64) {
+        let policy = self.policy.load();
+        // Keep the last reference until retain releases the entry locks. Dropping
+        // a CIDR also frees its entire user registry.
+        let mut retired = Vec::new();
+        self.cidr_buckets.shards[index].retain(|key, bucket| {
+            if !bucket.can_reclaim(epoch) || policy.cidr_rule_keys.contains(key) {
+                return true;
+            }
+            retired.push(Arc::clone(bucket));
+            false
         });
     }
 }

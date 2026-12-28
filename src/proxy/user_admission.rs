@@ -83,6 +83,19 @@ impl UserAdmissionState {
         self.epoch = self.epoch.checked_add(1).unwrap_or(u64::MAX);
     }
 
+    // Config acknowledgement and the last owner drop can arrive in either order.
+    // Pending deletions still fence stale snapshots. Incarnations are process-wide.
+    fn retire_if_unused(&mut self, user: &str) {
+        if self
+            .users
+            .get(user)
+            .is_some_and(|record| record.configured.is_none() && record.mutation_override.is_none())
+            && !self.owners_by_user.contains_key(user)
+        {
+            self.users.remove(user);
+        }
+    }
+
     fn owner_tokens(&self, user: &str) -> Vec<CancellationToken> {
         self.owners_by_user
             .get(user)
@@ -297,6 +310,7 @@ impl UserAdmissionAuthority {
                 }
 
                 let new_effective = state.users.get(&user).and_then(UserRecord::effective);
+                let mut revoke = false;
                 if old_effective != new_effective {
                     let identity_changed = old_effective.map(|entry| entry.credential_id)
                         != new_effective.map(|entry| entry.credential_id);
@@ -319,13 +333,16 @@ impl UserAdmissionAuthority {
                             (None, None) => {}
                         }
                     }
-                    if identity_changed
+                    revoke = identity_changed
                         || old_effective.is_some_and(|entry| entry.enabled)
-                            && new_effective.is_none_or(|entry| !entry.enabled)
-                    {
-                        let tokens = state.owner_tokens(&user);
-                        cancellations.push((user, tokens));
-                    }
+                            && new_effective.is_none_or(|entry| !entry.enabled);
+                }
+                if desired.is_none() {
+                    state.retire_if_unused(&user);
+                }
+                if revoke {
+                    let tokens = state.owner_tokens(&user);
+                    cancellations.push((user, tokens));
                 }
             }
 
@@ -564,6 +581,7 @@ impl UserAdmissionAuthority {
             .unwrap_or(false);
         if remove_user {
             state.owners_by_user.remove(user);
+            state.retire_if_unused(user);
         }
     }
 }

@@ -382,6 +382,20 @@ pub(crate) fn spawn_middle_proxy_runtime_tasks(
     });
 }
 
+/// Report the floor once at generation activation, outside parsing and session creation.
+pub(super) fn warn_on_c2me_capacity_floor(generation: u64, config: &ProxyConfig) {
+    let configured = config.general.me_c2me_channel_capacity;
+    let effective = config.general.effective_me_c2me_channel_capacity();
+    if configured != effective {
+        warn!(
+            generation,
+            configured,
+            effective,
+            "general.me_c2me_channel_capacity is below the client-to-ME queue minimum"
+        );
+    }
+}
+
 pub(crate) fn log_filter_spec(has_rust_log: bool, effective_log_level: &LogLevel) -> String {
     if has_rust_log {
         std::env::var("RUST_LOG")

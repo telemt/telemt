@@ -189,6 +189,28 @@ mod tests {
     }
 
     #[test]
+    fn native_and_web_ipv6_listeners_are_ipv6_only() {
+        for transport in [ListenerTransport::Mtproxy, ListenerTransport::Web] {
+            let mut config = ProxyConfig::default();
+            let mut entry = listener("::", 0);
+            entry.transport = transport;
+            if transport == ListenerTransport::Web {
+                entry.web_trusted_proxy_cidrs = vec!["::1/128".parse().unwrap()];
+            }
+            config.server.listeners = vec![entry];
+            config.network.ipv6 = Some(true);
+            let plan = listener_bind_plan(&config).unwrap();
+            let spec = plan.values().next().unwrap();
+            assert!(spec.options.ipv6_only);
+            match crate::transport::create_listener(spec.addr, &spec.options) {
+                Ok(socket) => assert!(socket.only_v6().unwrap()),
+                Err(error) if crate::peer_identity::ipv6_unavailable(&error) => continue,
+                Err(error) => panic!("bind {transport:?}: {error}"),
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_effective_endpoint_is_rejected() {
         let mut config = ProxyConfig::default();
         config.server.listeners = vec![listener("127.0.0.1", 443), listener("127.0.0.1", 443)];
