@@ -1,11 +1,13 @@
 [package]
 name = "telemt"
-version = "3.5.17"
+version = "3.5.18"
 edition = "2024"
 rust-version = "1.88"
 
 [features]
 redteam_offline_expected_fail = []
+# Instrument only the test binary, in a separate pass from latency measurements.
+measure_allocations = []
 
 [dependencies]
 # C
@@ -95,6 +97,7 @@ rustls = { version = "0.23.43", default-features = false, features = [
 webpki-roots = "1.0.9"
 
 [dev-dependencies]
+stats_alloc = "0.1.10"
 tokio-test = "0.4.5"
 criterion = "0.8.2"
 proptest = "1.11.0"
