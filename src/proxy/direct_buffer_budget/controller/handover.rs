@@ -14,7 +14,7 @@ pub(super) async fn memory_sample() -> Option<SystemMemorySample> {
     SAMPLING.try_with(|started| started.set(true)).ok()?;
     tokio::task::yield_now().await;
     Some(SystemMemorySample {
-        total_bytes: 1024 * MIB as u64,
+        total_bytes: Some(1024 * MIB as u64),
         available_bytes: 768 * MIB as u64,
         process_rss_bytes: MIB as u64,
     })

@@ -64,7 +64,8 @@ pub(crate) struct DirectBufferBudgetSnapshot {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SystemMemorySample {
-    total_bytes: u64,
+    // A finite zero cgroup limit is distinct from an unavailable sample.
+    total_bytes: Option<u64>,
     available_bytes: u64,
     process_rss_bytes: u64,
 }
@@ -219,7 +220,7 @@ impl DirectBufferBudget {
 
     fn update_system_sample(&self, sample: SystemMemorySample) {
         self.memory_total_bytes
-            .store(sample.total_bytes, Ordering::Relaxed);
+            .store(sample.total_bytes.unwrap_or_default(), Ordering::Relaxed);
         self.memory_available_bytes
             .store(sample.available_bytes, Ordering::Relaxed);
         self.process_rss_bytes

@@ -12,14 +12,7 @@ pub(crate) async fn resolve_direct_buffer_hard_limit(configured: usize) -> usize
     if configured != 0 {
         return align_down(configured);
     }
-    let sample = read_system_memory_sample().await;
-    if sample.total_bytes == 0 {
-        return AUTO_HARD_FALLBACK_BYTES;
-    }
-    let derived = (sample.total_bytes / 4)
-        .clamp(AUTO_HARD_MIN_BYTES as u64, AUTO_HARD_MAX_BYTES as u64)
-        .min(sample.total_bytes);
-    align_down(derived as usize).max(DIRECT_BUFFER_UNIT_BYTES)
+    automatic_hard_limit(read_system_memory_sample().await)
 }
 
 /// Runs the control-plane loop for Direct budget and shared pool pressure.
@@ -55,7 +48,9 @@ pub(crate) async fn run_direct_buffer_budget_controller(
 
         let snapshot = budget.snapshot();
         let connection_pct = connection_fill_pct(connection_slots.as_ref(), max_connections);
-        let memory_available_pct = percentage(sample.available_bytes, sample.total_bytes);
+        let memory_available_pct = sample
+            .total_bytes
+            .map(|total| percentage(sample.available_bytes, total).unwrap_or(0));
         let saturated = |capacity| {
             percentage(snapshot.reserved_bytes, capacity).is_some_and(|value| value >= 90)
         };
@@ -85,7 +80,7 @@ pub(crate) async fn run_direct_buffer_budget_controller(
         );
         stats.set_buffer_pool_replaced_nonstandard_total(pool_snapshot.replaced_nonstandard);
 
-        let headroom_target = if sample.total_bytes == 0 {
+        let headroom_target = if sample.total_bytes.is_none() {
             snapshot.hard_limit_bytes
         } else {
             snapshot
@@ -164,41 +159,9 @@ async fn read_system_memory_sample() -> SystemMemorySample {
 
     #[cfg(target_os = "linux")]
     {
-        let meminfo = tokio::fs::read_to_string("/proc/meminfo")
+        tokio::task::spawn_blocking(|| linux::read_sample(std::path::Path::new("/")))
             .await
-            .unwrap_or_default();
-        let status = tokio::fs::read_to_string("/proc/self/status")
-            .await
-            .unwrap_or_default();
-        let host_total = parse_kib_field(&meminfo, "MemTotal:");
-        let host_available = parse_kib_field(&meminfo, "MemAvailable:");
-        let process_rss = parse_kib_field(&status, "VmRSS:");
-
-        let cgroup_v2_max = read_cgroup_limit("/sys/fs/cgroup/memory.max").await;
-        let cgroup_v2_current = read_u64_file("/sys/fs/cgroup/memory.current").await;
-        let cgroup_v1_max = read_cgroup_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes").await;
-        let cgroup_v1_current = read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes").await;
-        let cgroup_max = cgroup_v2_max.or(cgroup_v1_max);
-        let cgroup_current = cgroup_v2_current.or(cgroup_v1_current);
-
-        let total = match (host_total, cgroup_max) {
-            (0, Some(limit)) => limit,
-            (host, Some(limit)) => host.min(limit),
-            (host, None) => host,
-        };
-        let cgroup_available = cgroup_max
-            .zip(cgroup_current)
-            .map(|(limit, current)| limit.saturating_sub(current));
-        let available = match (host_available, cgroup_available) {
-            (0, Some(value)) => value,
-            (host, Some(value)) => host.min(value),
-            (host, None) => host,
-        };
-        return SystemMemorySample {
-            total_bytes: total,
-            available_bytes: available,
-            process_rss_bytes: process_rss,
-        };
+            .unwrap_or_default()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -206,37 +169,18 @@ async fn read_system_memory_sample() -> SystemMemorySample {
     }
 }
 
-#[cfg(target_os = "linux")]
-async fn read_cgroup_limit(path: &str) -> Option<u64> {
-    let raw = tokio::fs::read_to_string(path).await.ok()?;
-    let raw = raw.trim();
-    if raw == "max" {
-        return None;
-    }
-    let value = raw.parse::<u64>().ok()?;
-    (value < (1u64 << 60)).then_some(value)
+fn automatic_hard_limit(sample: SystemMemorySample) -> usize {
+    let Some(total) = sample.total_bytes else {
+        return AUTO_HARD_FALLBACK_BYTES;
+    };
+    let derived = (total / 4)
+        .clamp(AUTO_HARD_MIN_BYTES as u64, AUTO_HARD_MAX_BYTES as u64)
+        .min(total);
+    align_down(derived as usize).max(DIRECT_BUFFER_UNIT_BYTES)
 }
 
 #[cfg(target_os = "linux")]
-async fn read_u64_file(path: &str) -> Option<u64> {
-    tokio::fs::read_to_string(path)
-        .await
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-#[cfg(target_os = "linux")]
-fn parse_kib_field(raw: &str, key: &str) -> u64 {
-    raw.lines()
-        .find_map(|line| {
-            let value = line.strip_prefix(key)?.split_whitespace().next()?;
-            value.parse::<u64>().ok()
-        })
-        .unwrap_or(0)
-        .saturating_mul(1024)
-}
+mod linux;
 
 #[cfg(test)]
 mod handover;
