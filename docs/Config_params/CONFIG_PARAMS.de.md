@@ -114,6 +114,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
 | Schlüssel | Typ | Default | Hot-Reload |
 | --- | --- | --- | --- |
 | [`destination`](#loggingdestination) | `"stderr"` / `"syslog"` / `"file"` | `"stderr"` | `✘` |
+| [`timezone`](#loggingtimezone) | `String` | UTC | `✘` |
 | [`path`](#loggingpath) | `String` | — | `✘` |
 | [`rotation`](#loggingrotation) | `"never"` / `"minutely"` / `"hourly"` / `"daily"` / `"weekly"` | `"never"` | `✘` |
 | [`max_size_bytes`](#loggingmax_size_bytes) | `u64` | `0` | `✘` |
@@ -129,6 +130,15 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
     [logging]
     destination = "file"
     path = "/var/log/telemt.log"
+    ```
+## logging.timezone
+  - **Einschränkungen / Validierung**: Muss ein gültiger IANA-Zeitzonenname sein.
+  - **Beschreibung**: Legt die Zeitzone für die Protokollziele `stderr` und `file` fest. Bei gesetzter Zeitzone enthalten die Zeitstempel einen numerischen Offset, zum Beispiel `-05:00`. Standard bleibt UTC (`Z`). Syslog und Dateirotation bleiben unverändert.
+  - **Beispiel**:
+
+    ```toml
+    [logging]
+    timezone = "America/New_York"
     ```
 ## logging.path
   - **Einschränkungen / Validierung**: Erforderlich, wenn `logging.destination = "file"`; darf nicht leer sein.

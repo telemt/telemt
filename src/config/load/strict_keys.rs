@@ -497,6 +497,7 @@ const TELEMETRY_CONFIG_KEYS: &[&str] = &["core_enabled", "user_enabled", "me_lev
 const LINKS_CONFIG_KEYS: &[&str] = &["show", "public_host", "public_port"];
 const LOGGING_CONFIG_KEYS: &[&str] = &[
     "destination",
+    "timezone",
     "path",
     "rotation",
     "max_size_bytes",

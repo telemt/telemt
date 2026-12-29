@@ -114,6 +114,7 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
 | Key | Type | Default | Hot-Reload |
 | --- | ---- | ------- | ---------- |
 | [`destination`](#loggingdestination) | `"stderr"` / `"syslog"` / `"file"` | `"stderr"` | `✘` |
+| [`timezone`](#loggingtimezone) | `String` | UTC | `✘` |
 | [`path`](#loggingpath) | `String` | — | `✘` |
 | [`rotation`](#loggingrotation) | `"never"` / `"minutely"` / `"hourly"` / `"daily"` / `"weekly"` | `"never"` | `✘` |
 | [`max_size_bytes`](#loggingmax_size_bytes) | `u64` | `0` | `✘` |
@@ -129,6 +130,15 @@ WEB settings have separate lifetimes: `carrier_method` and retry jitter belong t
     [logging]
     destination = "file"
     path = "/var/log/telemt.log"
+    ```
+## logging.timezone
+  - **Constraints / validation**: Must be a recognized IANA time zone name.
+  - **Description**: Sets the time zone for the `stderr` and `file` destinations. Configured timestamps include a numeric offset, such as `-05:00`. The default remains UTC (`Z`). Syslog and file rotation are unaffected.
+  - **Example**:
+
+    ```toml
+    [logging]
+    timezone = "America/New_York"
     ```
 ## logging.path
   - **Constraints / validation**: Required when `logging.destination = "file"`; must not be empty.

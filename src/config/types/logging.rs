@@ -100,6 +100,9 @@ pub struct LoggingConfig {
     /// Effective logging destination.
     #[serde(default)]
     pub destination: LoggingDestination,
+    /// IANA time zone for application log timestamps. Defaults to UTC.
+    #[serde(default)]
+    pub timezone: Option<chrono_tz::Tz>,
     /// File path used when `destination = "file"`.
     #[serde(default)]
     pub path: Option<String>,
@@ -121,6 +124,7 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             destination: LoggingDestination::Stderr,
+            timezone: None,
             path: None,
             rotation: LogRotation::Never,
             max_size_bytes: 0,

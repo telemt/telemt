@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn log_timestamp_defaults_to_utc() {
+    let mut timestamp = String::new();
+    LogTimestamp(None)
+        .format_time(&mut Writer::new(&mut timestamp))
+        .unwrap();
+
+    assert!(timestamp.ends_with('Z'), "{timestamp}");
+    assert!(DateTime::parse_from_rfc3339(&timestamp).is_ok());
+}
+
+#[test]
+fn log_timestamp_preserves_microseconds_and_distinguishes_dst_offsets() {
+    let timezone = chrono_tz::America::New_York;
+    for (utc, expected) in [
+        (
+            "2026-11-01T05:30:00.123456Z",
+            "2026-11-01T01:30:00.123456-04:00",
+        ),
+        (
+            "2026-11-01T06:30:00.123456Z",
+            "2026-11-01T01:30:00.123456-05:00",
+        ),
+    ] {
+        let mut timestamp = String::new();
+        LogTimestamp::write_zoned(
+            &mut Writer::new(&mut timestamp),
+            utc.parse().unwrap(),
+            timezone,
+        )
+        .unwrap();
+        assert_eq!(timestamp, expected);
+    }
+}
+
+#[test]
 fn test_parse_log_cli_options_default() {
     let args: Vec<String> = vec![];
     let options = parse_log_cli_options(&args).unwrap();
