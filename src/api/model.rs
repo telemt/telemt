@@ -96,6 +96,11 @@ pub(super) struct HealthReadyData {
     pub(super) total_upstreams: usize,
 }
 
+#[derive(Serialize)]
+pub(super) struct RestartAccepted {
+    pub(super) restarting: bool,
+}
+
 #[derive(Serialize, Clone)]
 pub(super) struct ClassCount {
     pub(super) class: String,
