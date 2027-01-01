@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::proxy::direct_buffer_budget::DirectBufferBudget;
 #[cfg(test)]
 use crate::proxy::direct_buffer_budget::fallback_direct_buffer_hard_limit;
-use crate::proxy::handshake::{AuthProbeSaturationState, AuthProbeState};
+use crate::proxy::handshake::{AuthProbeSaturationState, AuthProbeState, AuthScanAdmission};
 use crate::proxy::middle_relay::{DesyncDedupRotationState, RelayIdleCandidateRegistry};
 use crate::proxy::traffic_limiter::TrafficLimiter;
 use crate::proxy::user_admission::{
@@ -81,6 +81,8 @@ pub(crate) struct HandshakeSharedState {
     pub(crate) recent_user_ring_seq: AtomicU64,
     pub(crate) auth_expensive_checks_total: AtomicU64,
     pub(crate) auth_budget_exhausted_total: AtomicU64,
+    /// FIFO admission authority bounding concurrent full user scans.
+    pub(crate) auth_scan_admission: AuthScanAdmission,
 }
 
 pub(crate) struct MiddleRelaySharedState {
@@ -172,6 +174,7 @@ impl ProxySharedState {
                 recent_user_ring_seq: AtomicU64::new(0),
                 auth_expensive_checks_total: AtomicU64::new(0),
                 auth_budget_exhausted_total: AtomicU64::new(0),
+                auth_scan_admission: AuthScanAdmission::default(),
             },
             middle_relay: MiddleRelaySharedState {
                 desync_dedup: DashMap::new(),

@@ -155,36 +155,6 @@ pub(super) fn record_recent_user_success_in(shared: &ProxySharedState, hint_key:
     ring[idx].store(hint_key, Ordering::Relaxed);
 }
 
-pub(super) fn mark_candidate_if_new(
-    tried_user_ids: &mut [u32],
-    tried_len: &mut usize,
-    user_id: u32,
-) -> bool {
-    if tried_user_ids[..*tried_len].contains(&user_id) {
-        return false;
-    }
-    if *tried_len < tried_user_ids.len() {
-        tried_user_ids[*tried_len] = user_id;
-        *tried_len += 1;
-    }
-    true
-}
-
-pub(super) fn budget_for_validation(total_users: usize, overload: bool, has_hint: bool) -> usize {
-    if total_users == 0 {
-        return 0;
-    }
-    if !overload {
-        return total_users;
-    }
-    let cap = if has_hint {
-        OVERLOAD_CANDIDATE_BUDGET_HINTED
-    } else {
-        OVERLOAD_CANDIDATE_BUDGET_UNHINTED
-    };
-    total_users.min(cap.max(1))
-}
-
 pub(super) fn validate_mtproto_secret_candidate(
     handshake: &[u8; HANDSHAKE_LEN],
     dec_prekey: &[u8; PREKEY_LEN],

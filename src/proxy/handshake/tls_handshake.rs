@@ -255,7 +255,7 @@ where
         session_id_len: validation_session_id_len,
         user: validated_user,
         secret: validated_secret,
-        user_id: validated_user_id,
+        hint_key: validated_hint_key,
     } = validation;
     // Reserve the replay digest before any asynchronous policy work so a concurrent
     // duplicate cannot pass the check-to-commit window.
@@ -395,14 +395,9 @@ where
 
     auth_probe_record_success_in(shared, peer.ip());
 
-    if let Some(user_id) = validated_user_id {
-        if let Some(entry) = config
-            .runtime_user_auth()
-            .and_then(|snapshot| snapshot.entry_by_id(user_id))
-        {
-            sticky_hint_record_success_in(shared, peer.ip(), entry.hint_key, client_sni.as_deref());
-            record_recent_user_success_in(shared, entry.hint_key);
-        }
+    if let Some(hint_key) = validated_hint_key {
+        sticky_hint_record_success_in(shared, peer.ip(), hint_key, client_sni.as_deref());
+        record_recent_user_success_in(shared, hint_key);
     }
 
     HandshakeResult::Success((

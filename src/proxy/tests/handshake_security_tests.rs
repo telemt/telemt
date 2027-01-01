@@ -13,7 +13,11 @@ fn make_valid_tls_handshake(secret: &[u8], timestamp: u32) -> Vec<u8> {
     make_valid_tls_handshake_with_fill(secret, timestamp, 0x42)
 }
 
-fn make_valid_tls_handshake_with_fill(secret: &[u8], timestamp: u32, fill: u8) -> Vec<u8> {
+pub(super) fn make_valid_tls_handshake_with_fill(
+    secret: &[u8],
+    timestamp: u32,
+    fill: u8,
+) -> Vec<u8> {
     const TLS_AES_128_GCM_SHA256: [u8; 2] = [0x13, 0x01];
     const TLS_EXTENSION_KEY_SHARE: u16 = 0x0033;
     const X25519_KEY_SHARE_LEN: usize = 32;
@@ -153,7 +157,7 @@ fn make_valid_tls_client_hello_with_alpn(
     record
 }
 
-fn make_valid_tls_client_hello_with_sni_and_alpn(
+pub(super) fn make_valid_tls_client_hello_with_sni_and_alpn(
     secret: &[u8],
     timestamp: u32,
     sni_host: &str,
@@ -249,7 +253,7 @@ fn test_config_with_secret_hex(secret_hex: &str) -> ProxyConfig {
     cfg
 }
 
-fn make_valid_mtproto_handshake(
+pub(super) fn make_valid_mtproto_handshake(
     secret_hex: &str,
     proto_tag: ProtoTag,
     dc_idx: i16,
@@ -1264,7 +1268,7 @@ async fn tls_runtime_snapshot_updates_sticky_and_recent_hints() {
 }
 
 #[tokio::test]
-async fn tls_overload_budget_limits_candidate_scan_depth() {
+async fn tls_overload_admitted_invalid_scan_checks_every_candidate() {
     let mut config = ProxyConfig::default();
     config.access.users.clear();
     config.access.ignore_time_skew = true;
@@ -1312,21 +1316,21 @@ async fn tls_overload_budget_limits_candidate_scan_depth() {
             .handshake
             .auth_budget_exhausted_total
             .load(Ordering::Relaxed),
-        1,
-        "overload mode must account budget exhaustion when scan is capped"
+        0,
+        "an admitted overload scan completes, so no budget is exhausted"
     );
     assert_eq!(
         shared
             .handshake
             .auth_expensive_checks_total
             .load(Ordering::Relaxed),
-        OVERLOAD_CANDIDATE_BUDGET_UNHINTED as u64,
-        "overload scan depth must stay within capped candidate budget"
+        32,
+        "overload must not truncate an admitted scan; each user is checked once"
     );
 }
 
 #[tokio::test]
-async fn tls_expensive_invalid_scan_activates_saturation_budget() {
+async fn tls_expensive_invalid_scan_activates_saturation_without_truncation() {
     let mut config = ProxyConfig::default();
     config.access.users.clear();
     config.access.ignore_time_skew = true;
@@ -1403,16 +1407,16 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
             .handshake
             .auth_budget_exhausted_total
             .load(Ordering::Relaxed),
-        1,
-        "second invalid probe must be capped by overload budget"
+        0,
+        "second invalid probe is admitted and completes"
     );
     assert_eq!(
         shared
             .handshake
             .auth_expensive_checks_total
             .load(Ordering::Relaxed),
-        80 + OVERLOAD_CANDIDATE_BUDGET_UNHINTED as u64,
-        "saturation budget must bound follow-up invalid scans"
+        160,
+        "saturation must not truncate follow-up scans; CPU is bounded by admission"
     );
 }
 
